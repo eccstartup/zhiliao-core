@@ -1,0 +1,48 @@
+{
+  "name": "routerplus",
+  "version": "0.1.0",
+  "description": "LLM provider presets and connection resolution for routerplus: configure once to reach 28 providers without looking up endpoints, auth headers, model-list URLs or model names.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js",
+      "require": "./dist/cjs/index.js"
+    },
+    "./config-file": {
+      "types": "./dist/esm/config-file.d.ts",
+      "import": "./dist/esm/config-file.js",
+      "require": "./dist/cjs/config-file.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "keywords": [
+    "llm",
+    "ai",
+    "provider",
+    "anthropic",
+    "openai",
+    "gemini",
+    "deepseek",
+    "routerplus"
+  ],
+  "scripts": {
+    "build": "npm run build:esm && npm run build:cjs",
+    "build:esm": "tsc -p tsconfig.esm.json",
+    "build:cjs": "tsc -p tsconfig.cjs.json && node scripts/write-cjs-package.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}

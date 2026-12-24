@@ -1,0 +1,20 @@
+{
+  "name": "zhiliao-core",
+  "version": "0.1.0",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "bin": { "zhiliao-core": "dist/cli.js" },
+  "exports": {
+    ".": "./dist/index.js",
+    "./routerplus": "./dist/routerplus/typescript/src/index.js",
+    "./routerplus/config-file": "./dist/routerplus/typescript/src/config-file.js"
+  },
+  "files": ["dist", "src/routerplus/LICENSE", "src/routerplus/UPSTREAM.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test test/*.test.mjs"
+  },
+  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.3" }
+}
