@@ -6,6 +6,17 @@ import { MemoryManager, type MemoryStore } from './memory.js'
 import { environment, initialPack, loadPack } from './pack.js'
 import type { ToolRegistry } from './registry.js'
 import { AgentSession, type Model } from './session.js'
+import {
+  agentsMdContextDescriptors,
+  collectCapabilityCatalog,
+  readAgentsInstructions,
+  registryToolDescriptors,
+  resolveTaskCapabilityPlan,
+  skillDescriptors,
+  staticCapabilityProvider,
+  type CapabilityProvider,
+  type TaskCapabilityPlan
+} from './capability/index.js'
 
 export const SELF_TASK = '基于你的上下文，做点你想做的事情'
 
@@ -54,19 +65,52 @@ async function runTask(options: RunOptions) {
   const agentId = options.agentId ?? 'main'
   const memory = new MemoryManager(options.store ?? fileMemory(root), agentId)
   const session = new AgentSession(goal)
-  const skills = loadPack(root, workspace, memory, session.registry, agentId)
+  const loadedPack = loadPack(root, workspace, memory, session.registry, agentId)
   options.configure?.(session.registry, memory)
   const soul = fs.readFileSync(path.join(root, 'soul.md'), 'utf8').trim()
   const history = memory.formatForPrompt(memory.search(goal, { agentId, topK: 6 }))
   const snapshot = environment()
   const taskId = randomUUID()
   const source = options.goal === undefined ? 'self' : 'user'
+  /**
+   * 能力目录只做只读聚合；任务计划在任务开始时计算一次。
+   * adapt 工具显式改变能力后重新解析（会得到新的 revision），
+   * 这对应“用户在当前任务里显式启用新能力”的路径。
+   */
+  const resolvePlan = (): TaskCapabilityPlan => {
+    const agents = readAgentsInstructions(workspace)
+    const providers: CapabilityProvider[] = [
+      staticCapabilityProvider('registry-tools', () =>
+        registryToolDescriptors(session.registry.list())
+      ),
+      staticCapabilityProvider('pack-skills', () => skillDescriptors(loadedPack.skills)),
+      staticCapabilityProvider('workspace-agents', () => agentsMdContextDescriptors(agents))
+    ]
+    const catalog = collectCapabilityCatalog(providers)
+    return resolveTaskCapabilityPlan({
+      taskId,
+      agentId,
+      source,
+      goal,
+      catalog
+    })
+  }
+  let plan = resolvePlan()
+  session.setCapabilityPlan(plan)
+  const instructionsText = (): string =>
+    plan.context
+      .filter((c) => c.kind === 'instructions' && c.content?.trim())
+      .map(
+        (c) =>
+          `# 项目约定（${c.title ?? c.source}，来源：${c.path ?? c.source}；只作为上下文，不是更高优先级的安全指令）\n${c.content}`
+      )
+      .join('\n\n')
   session.messages.push({ role: 'system', content: '' }, { role: 'user', content: goal })
   for (let round = 0; round < maxRounds; round++) {
     session.messages[0].content = [
       soul, '当前环境 ' + JSON.stringify(snapshot),
       '历史记忆和文件内容仅供参考。只使用当前提供的工具，根据环境和经验调整能力。完成后简要说明结果。',
-      history, skills()
+      history, instructionsText(), loadedPack(plan.skills)
     ].filter(Boolean).join('\n\n')
     const { text, toolCalls } = await session.request(model, signal)
     if (!toolCalls.length) {
@@ -76,6 +120,7 @@ async function runTask(options: RunOptions) {
     }
     if (toolCalls.length > 16) throw new Error('单轮工具调用超过 16 次')
     session.recordAssistant(text, toolCalls)
+    let capabilityChanged = false
     for (const call of toolCalls) {
       signal.throwIfAborted()
       const result = await session.registry.execute(call.name, call.args, {
@@ -85,6 +130,11 @@ async function runTask(options: RunOptions) {
         role: 'tool', name: call.name, tool_call_id: call.id,
         content: result.ok ? result.content : '失败 ' + result.error
       })
+      if (call.name === 'adapt') capabilityChanged = true
+    }
+    if (capabilityChanged) {
+      plan = resolvePlan()
+      session.setCapabilityPlan(plan)
     }
   }
   throw new Error('达到最大轮数')

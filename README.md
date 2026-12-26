@@ -38,6 +38,60 @@ zhiliao-core run '观察环境，创建一个筛选工作区中 Markdown 文件�
 
 删除 adapt 后可直接编辑 pack.json 恢复。模型能用 adapt 从上述数据源重新创建工具。宿主决定额外可执行的操作。
 
+## 统一能力层
+
+内核自带只读的 Capability Catalog 和任务级 `TaskCapabilityPlan`，不改变各执行器：
+
+```js
+import {
+  AgentSession, ToolRegistry, registryToolDescriptors, skillDescriptors,
+  collectCapabilityCatalog, staticCapabilityProvider, resolveTaskCapabilityPlan,
+  readAgentsInstructions, agentsMdContextDescriptors
+} from 'zhiliao-core'
+
+const session = new AgentSession('目标任务')
+const plan = resolveTaskCapabilityPlan({
+  taskId: 'task-1', agentId: 'main', source: 'chat', catalog: collectCapabilityCatalog([
+    staticCapabilityProvider('tools', () => registryToolDescriptors(session.registry.list())),
+    staticCapabilityProvider('skills', () => skillDescriptors(mySkills)),
+    staticCapabilityProvider('agents-md', () =>
+      agentsMdContextDescriptors(readAgentsInstructions(workspaceRoot)))
+  ]),
+  select: {
+    // 宿主可在这里按身份 / 权限 / 只读策略收紧；不传 = enabled 且 ready 的能力都可用
+    tool: (descriptor) => descriptor.tool?.risk === 'exec' ? { allowed: false, code: 'identity_scope' } : undefined
+  }
+})
+session.setCapabilityPlan(plan) // 之后 request() 默认只把 plan.tools 里的工具交给模型
+```
+
+- `CapabilityDescriptor`：id / kind / packageId / origin / version / provides / requires / health / tool / context。
+- `CapabilityCatalog` 只读聚合；单个 Provider 抛错只记录 issue；新增能力种类只需要新增 Provider。
+- `TaskCapabilityPlan` 是纯数据：`tools`、`skills`、`context`、`triggers`、`grants`、`provenance`、`excluded`、`revision`。
+- `readAgentsInstructions(root, { targetPath })` 读取「工作区根 → 目标目录」的 AGENTS.md 链，拒绝越界符号链接；它们只作为上下文，不是安全指令。
+- `validateAgentSkill()` / `validateAgentSkillDirectory()` 按 Agent Skills 规范校验；知了私有字段进入宿主扩展区，不污染标准字段。
+- `readAgentPlugin(root)` 只读预览 Agent Plugins 1.1.0 包（Skills + MCP）；hooks 只报告不支持，不执行。
+- `writeContextBundle()` / `readContextBundle()` / `previewContextBundleExport()` 实现 Context Bundle v1 的薄约定：`context.json` + 可选 `AGENTS.md` + `skills/` + `knowledge/<id>/source.md|meta.json` + `artifacts/`；校验清单、逐文件 sha256 / 大小、记录未知文件；默认不覆盖、不导出敏感信息。
+- `scanContextBundleText()` / `scanContextBundleSecrets()` 在导出前提示疑似密钥（只返回遮蔽片段）；`rewriteContextBundleLinks()` 把绝对路径 Markdown 链接改成包内相对路径或源 URL，无法映射的记为待解决链接。
+- 安全边界：能力目录不执行工具；权限声明不是系统级沙箱；第三方 hooks / 任意主进程代码不开放。
+
+```js
+import { writeContextBundle, readContextBundle, previewContextBundleExport } from 'zhiliao-core'
+
+const input = {
+  instructions: '# 项目约定',
+  knowledge: [{ id: 'meeting-1', title: '会议纪要', content: '# 会议\n…', source: { kind: 'text' } }],
+  artifacts: [{ path: 'report.md', sourcePath: '/abs/path/report.md' }]
+}
+const preview = previewContextBundleExport(input)
+if (preview.sensitive.length) console.warn('先核对敏感信息', preview.sensitive)
+
+const written = writeContextBundle('/tmp/meeting-context', input) // 默认不覆盖、发现敏感信息时拒绝
+const bundle = readContextBundle('/tmp/meeting-context') // ok=false 时不要导入任何条目
+```
+
+Context Bundle 只是包格式；导入后写进资料库、Skills 或任务上下文由宿主负责。内容哈希与快照原文可核对，导入端会得到新的本地 material id。
+
 ## 嵌入
 
 ```js

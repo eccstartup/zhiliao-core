@@ -4,7 +4,7 @@ import path from 'node:path'
 import { save } from './files.js'
 import { MemoryManager, sensitiveHit } from './memory.js'
 import { parseSkill, validateSkillName } from './skills.js'
-import type { ToolSpec } from './types.js'
+import type { Skill, ToolSpec } from './types.js'
 import { ToolRegistry } from './registry.js'
 
 const sources = ['environment', 'list', 'read', 'recall', 'remember', 'adapt'] as const
@@ -21,6 +21,16 @@ interface Recipe {
 export interface Pack {
   tools: Recipe[]
   skills: string[]
+}
+
+/**
+ * 加载结果可以继续当作旧 API 调用：loaded() = 全部 Skill 文本。
+ * loaded(skillNames) = 只拼接指定名字的 Skill（任务计划 / 索引装配用）；
+ * loaded.skills 给出当前（adapt 之后会变化的）解析结果。
+ */
+export interface LoadedPack {
+  (skillNames?: string[]): string
+  readonly skills: Skill[]
 }
 
 export function environment() {
@@ -149,7 +159,13 @@ function readText(workspace: string, name: string) {
   }
 }
 
-export function loadPack(root: string, workspace: string, memory: MemoryManager, registry: ToolRegistry, agentId = 'main') {
+export function loadPack(
+  root: string,
+  workspace: string,
+  memory: MemoryManager,
+  registry: ToolRegistry,
+  agentId = 'main'
+): LoadedPack {
   const file = path.join(root, 'pack.json')
   let pack: Pack = JSON.parse(fs.readFileSync(file, 'utf8'))
   validate(pack)
@@ -202,5 +218,20 @@ export function loadPack(root: string, workspace: string, memory: MemoryManager,
     }
   }
   install()
-  return () => pack.skills.join('\n\n')
+  const parsedSkills = (): Skill[] =>
+    pack.skills
+      .map((raw) => parseSkill(raw, false))
+      .filter((skill): skill is Skill => Boolean(skill))
+  const loaded = ((skillNames?: string[]) => {
+    if (!skillNames) return pack.skills.join('\n\n')
+    const allowed = new Set(skillNames)
+    return pack.skills
+      .filter((raw) => {
+        const skill = parseSkill(raw, false)
+        return Boolean(skill && allowed.has(skill.name))
+      })
+      .join('\n\n')
+  }) as LoadedPack
+  Object.defineProperty(loaded, 'skills', { get: parsedSkills, enumerable: true })
+  return loaded
 }
