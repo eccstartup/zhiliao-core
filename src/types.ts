@@ -97,4 +97,12 @@ export interface MemoryRecord {
   useCount: number
   expiresAt?: number
   pinned?: boolean
+  /** 环境状态库里的版本号；旧 JSONL/内核内存实现可缺省。 */
+  version?: number
+  /** 可寻址引用，例如 mem://zhiliao/m_ab12@3。 */
+  ref?: string
+  /** 共享活链接的来源身份与链接 id。 */
+  sharedFrom?: string
+  sharedVia?: string
+  sharedAccess?: 'read'
 }

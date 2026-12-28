@@ -286,13 +286,24 @@ export class MemoryManager {
     return true
   }
 
-  forget(opts: { id?: string; query?: string }): { removed: number } {
+  forget(opts: { id?: string; query?: string; agentId?: string }): { removed: number } {
     this.load()
-    if (opts.id) return { removed: this.delete(opts.id) ? 1 : 0 }
+    // 给了 agentId 就只能删这个身份自己的记忆（主身份兼容旧的无归属记录）。
+    const owns = (r: MemoryRecord): boolean =>
+      !opts.agentId || (r.agentId || this.defaultAgentId) === opts.agentId
+    if (opts.id) {
+      const record = this.records.get(opts.id)
+      return { removed: record && owns(record) && this.delete(record.id) ? 1 : 0 }
+    }
     if (!opts.query) return { removed: 0 }
-    const hits = this.search(opts.query, { topK: 20, minConfidence: 0, includeExpired: true })
+    const hits = this.search(opts.query, {
+      topK: 20,
+      minConfidence: 0,
+      includeExpired: true,
+      ...(opts.agentId ? { agentId: opts.agentId } : {})
+    })
     let removed = 0
-    for (const r of hits) if (this.delete(r.id)) removed++
+    for (const r of hits) if (owns(r) && this.delete(r.id)) removed++
     return { removed }
   }
 
