@@ -1074,8 +1074,13 @@ export class ExtensionRuntime {
     }
     const credentials = this.credentialValuesFor(manifest, record, policy)
     if (credentials.missing.length) {
-      record.health = 'needs-auth'
+      // 缺少凭据值的扩展保持停用；宿主配置后再由用户 / 预授权流程重新启用，
+      // 不能让记录继续显示为 active 却没有可调用的进程。
+      record.enabled = false
+      record.status = 'disabled'
+      record.health = 'needs-config'
       record.healthReason = `需要宿主提供凭据：${credentials.missing.join('、')}`
+      record.failureReason = `缺少凭据：${credentials.missing.join('、')}`
       record.updatedAt = this.clock()
       this.persist()
       return {
