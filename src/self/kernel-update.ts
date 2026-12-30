@@ -580,6 +580,32 @@ export function chooseKernelSlot(
   return bundled(rolledBackFrom, rollbackReason)
 }
 
+/** 标记任意版本槽失败；若它曾是候选 / 当前 / 稳定版本同时清除引用，交给选槽回退。 */
+export function failKernelVersion(
+  root: string,
+  id: string,
+  reason: string,
+  options: { now?: number; quarantined?: boolean } = {}
+): void {
+  const state = readKernelState(root)
+  if (!state) return
+  const now = options.now ?? Date.now()
+  const record = state.slots[id]
+  if (record) {
+    state.slots[id] = {
+      ...record,
+      status: options.quarantined ? 'quarantined' : 'failed',
+      failureReason: reason,
+      updatedAt: now
+    }
+  }
+  if (state.candidate === id) delete state.candidate
+  if (state.current === id) delete state.current
+  if (state.stable === id) delete state.stable
+  state.lastRollbackReason = reason
+  writeKernelState(root, state, now)
+}
+
 /**
  * 候选版本在启动阶段（加载 / 自检）失败时调用：标记失败、清除候选，
  * 使下一次选择回到稳定版本。
