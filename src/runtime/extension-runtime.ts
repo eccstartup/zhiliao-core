@@ -152,6 +152,28 @@ export interface ExtensionVerificationResult {
   errors: string[]
   warnings: string[]
   verifiedAt: number
+  /** 需要真实副作用 / 网络 / 凭据，安装前跳过、批准后在真实环境验证的用例。 */
+  deferred?: Array<{ name: string; tool: string; reason: string }>
+}
+
+export interface DeferredExtensionCheck {
+  name: string
+  tool: string
+  args?: Record<string, unknown>
+  expectOk?: boolean
+  reason: string
+}
+
+export interface ExtensionIntegrationResult {
+  ok: boolean
+  ran: boolean
+  id?: string
+  version?: string
+  checks: Array<{ name: string; tool: string; ok: boolean; message: string }>
+  errors: string[]
+  verifiedAt: number
+  /** 声明了真实行为但没有任何自动集成验证的工具 / 能力。 */
+  unverified: string[]
 }
 
 export type ExtensionActivationFailureCode =
@@ -733,6 +755,33 @@ export class ExtensionRuntime {
     return { values, missing }
   }
 
+  /** 清单里依赖真实副作用 / 网络 / 凭据的验证用例；安装前不运行，批准后在真实环境验证。 */
+  deferredChecks(manifest: ExtensionManifest): DeferredExtensionCheck[] {
+    const deferred: DeferredExtensionCheck[] = []
+    for (const check of manifest.checks ?? []) {
+      const declaration = manifest.tools.find((tool) => tool.contract.tool?.name === check.tool)
+      if (!declaration) continue
+      const semantics = declaration.contract.semantics
+      const permissions = declaration.contract.permissions
+      const needsRealEnvironment =
+        !semantics.readOnly ||
+        semantics.externalSideEffect ||
+        (permissions?.credentials?.length ?? 0) > 0 ||
+        (permissions?.scopes ?? []).some(
+          (scope) =>
+            (scope.kind === 'network' || scope.kind === 'credential') && scope.required !== false
+        )
+      if (!needsRealEnvironment) continue
+      deferred.push({
+        ...check,
+        reason: !semantics.readOnly || semantics.externalSideEffect
+          ? `工具 ${check.tool} 会写入或产生外部副作用`
+          : `工具 ${check.tool} 需要网络 / 凭据等真实环境`
+      })
+    }
+    return deferred
+  }
+
   /**
    * 隔离验证：结构 / 契约一致性 + 清单声明的验证用例。
    * 只提供临时数据目录与临时工作区，不提供网络、命令、凭据或真实用户路径。
@@ -765,13 +814,24 @@ export class ExtensionRuntime {
       for (const check of contractChecks) {
         if (!check.ok) errors.push(`${tool.contract.tool?.name ?? tool.contract.identity.name}：${check.message}`)
       }
-      // 验证用例必须是只读、无外部副作用的工具；写真实数据的行为不能作为自动验证。
-      const declared = manifest.checks?.filter((c) => c.tool === tool.contract.tool?.name) ?? []
-      if (declared.length && (!tool.contract.semantics.readOnly || tool.contract.semantics.externalSideEffect)) {
-        errors.push(`工具 ${tool.contract.tool?.name} 不是只读无副作用能力，不能作为安装前自动验证用例`)
+    }
+    const deferred = this.deferredChecks(manifest)
+    const deferredKeys = new Set(deferred.map((check) => `${check.tool}\u0000${check.name}`))
+    for (const check of deferred) {
+      warnings.push(`验证用例 ${check.name}（${check.reason}）安装前跳过；批准后在真实环境验证`)
+    }
+    if (errors.length) {
+      return {
+        ok: false,
+        id: manifest.id,
+        version: manifest.version,
+        checks,
+        errors,
+        warnings,
+        verifiedAt,
+        ...(deferred.length ? { deferred: deferred.map(({ name, tool, reason }) => ({ name, tool, reason })) } : {})
       }
     }
-    if (errors.length) return { ok: false, id: manifest.id, version: manifest.version, checks, errors, warnings, verifiedAt }
 
     const policy = policyArg ?? this.policy
     const sandboxRoot = canonicalPath(path.join(this.root, 'tmp', `verify-${crypto.randomUUID()}`))
@@ -811,6 +871,7 @@ export class ExtensionRuntime {
       })
       handle = started
       for (const check of manifest.checks ?? []) {
+        if (deferredKeys.has(`${check.tool}\u0000${check.name}`)) continue
         const startedAt = this.clock()
         const declaration = manifest.tools.find((t) => t.contract.tool?.name === check.tool)
         const timeout = declaration?.contract.invocation.timeoutMs ?? manifest.limits?.callTimeoutMs ?? this.defaultLimits.callTimeoutMs ?? 60_000
@@ -858,7 +919,8 @@ export class ExtensionRuntime {
         checks,
         errors,
         warnings,
-        verifiedAt
+        verifiedAt,
+        ...(deferred.length ? { deferred: deferred.map(({ name, tool, reason }) => ({ name, tool, reason })) } : {})
       }
     } catch (err) {
       return {
@@ -868,11 +930,131 @@ export class ExtensionRuntime {
         checks,
         errors: [...errors, err instanceof Error ? err.message : String(err)],
         warnings,
-        verifiedAt
+        verifiedAt,
+        ...(deferred.length ? { deferred: deferred.map(({ name, tool, reason }) => ({ name, tool, reason })) } : {})
       }
     } finally {
       if (handle) await this.stopChild(handle, 'verify-finished')
       removeQuietly(sandboxRoot)
+    }
+  }
+
+  /**
+   * 批准 / 启用后在真实环境运行延迟的集成验证用例。
+   * 会使用当前已授予的权限和凭据，可能产生真实副作用；调用方必须确认这是批准后的路径。
+   */
+  async verifyActiveExtension(
+    id: string,
+    options: { signal?: AbortSignal; onlyDeferred?: boolean } = {}
+  ): Promise<ExtensionIntegrationResult> {
+    await this.initialize()
+    const verifiedAt = this.clock()
+    const record = this.document.records[id]
+    const child = this.children.get(id)
+    if (!record || !child || record.status !== 'active' || !record.activeVersion) {
+      return {
+        ok: false,
+        ran: false,
+        id,
+        checks: [],
+        errors: [`扩展 ${id} 当前未启用，不能做集成验证`],
+        verifiedAt,
+        unverified: []
+      }
+    }
+    const manifestRead = this.readManifestForVersion(id, record.activeVersion)
+    if (!manifestRead.ok || !manifestRead.manifest) {
+      return {
+        ok: false,
+        ran: false,
+        id,
+        version: record.activeVersion,
+        checks: [],
+        errors: manifestRead.errors,
+        verifiedAt,
+        unverified: []
+      }
+    }
+    const manifest = manifestRead.manifest
+    const deferred = this.deferredChecks(manifest)
+    const deferredKeys = new Set(deferred.map((check) => `${check.tool}\u0000${check.name}`))
+    const toRun = options.onlyDeferred === false
+      ? [...(manifest.checks ?? [])]
+      : deferred
+    const verifiedToolNames = new Set(toRun.map((check) => check.tool))
+    const unverified: string[] = []
+    for (const tool of manifest.tools) {
+      const name = tool.contract.tool?.name
+      if (!name) continue
+      const semantics = tool.contract.semantics
+      const permissions = tool.contract.permissions
+      const needsReal =
+        !semantics.readOnly ||
+        semantics.externalSideEffect ||
+        (permissions?.credentials?.length ?? 0) > 0 ||
+        (permissions?.scopes ?? []).some(
+          (scope) =>
+            (scope.kind === 'network' || scope.kind === 'credential') && scope.required !== false
+        )
+      if (needsReal && !verifiedToolNames.has(name)) {
+        unverified.push(`${name}：需要真实副作用 / 网络 / 凭据，但没有对应的集成验证用例`)
+      }
+    }
+    const checks: ExtensionIntegrationResult['checks'] = []
+    const errors: string[] = []
+    for (const check of toRun) {
+      if (options.onlyDeferred !== false && !deferredKeys.has(`${check.tool}\u0000${check.name}`)) continue
+      const controller = new AbortController()
+      const onAbort = (): void => controller.abort()
+      options.signal?.addEventListener('abort', onAbort, { once: true })
+      const timeout = setTimeout(
+        () => controller.abort(),
+        manifest.limits?.callTimeoutMs ?? this.defaultLimits.callTimeoutMs ?? 60_000
+      )
+      const startedAt = this.clock()
+      try {
+        const result = await this.invokeHandler(check.tool, check.args ?? {}, {
+          taskId: 'extension-integration-verification',
+          goal: '批准后的真实环境集成验证',
+          signal: controller.signal,
+          source: 'host',
+          hooks: {}
+        })
+        const expectOk = check.expectOk !== false
+        const passed = result.ok === expectOk && !result.error?.includes('service_unavailable')
+        checks.push({
+          name: check.name,
+          tool: check.tool,
+          ok: passed,
+          message: passed
+            ? result.ok
+              ? (result.content || '调用成功').slice(0, 200)
+              : `按预期失败：${result.error ?? ''}`.slice(0, 200)
+            : `集成验证失败：${result.error ?? result.content?.slice(0, 200) ?? '未知错误'}`,
+          durationMs: this.clock() - startedAt
+        } as ExtensionIntegrationResult['checks'][number] & { durationMs?: number })
+      } catch (err) {
+        checks.push({
+          name: check.name,
+          tool: check.tool,
+          ok: false,
+          message: err instanceof Error ? err.message : String(err)
+        })
+      } finally {
+        clearTimeout(timeout)
+        options.signal?.removeEventListener('abort', onAbort)
+      }
+    }
+    for (const check of checks) if (!check.ok) errors.push(`${check.name}：${check.message}`)
+    return {
+      ok: errors.length === 0,
+      ran: toRun.length > 0,
+      id,
+      version: record.activeVersion,
+      checks,
+      errors,
+      verifiedAt,
+      unverified
     }
   }
 

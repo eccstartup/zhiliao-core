@@ -21,6 +21,7 @@ import type { SourceMessage } from '../routerplusClient.js'
 import {
   ExtensionRuntime,
   type ExtensionDescriptorView,
+  type ExtensionIntegrationResult,
   type ExtensionVerificationResult
 } from './extension-runtime.js'
 
@@ -89,6 +90,7 @@ export type ExtensionGrowthResult =
       candidateDirectory: string
       attempts: number
       verification: ExtensionVerificationResult
+      integration?: ExtensionIntegrationResult
       descriptors: ExtensionDescriptorView[]
       candidates: ExtensionGrowthCandidateResult[]
     }
@@ -114,6 +116,7 @@ export type ExtensionGrowthResult =
       candidateDirectory?: string
       errors: string[]
       verification?: ExtensionVerificationResult
+      integration?: ExtensionIntegrationResult
       candidates: ExtensionGrowthCandidateResult[]
     }
 
@@ -387,14 +390,64 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
       continue
     }
 
+    // 批准 / 启用后：只对需要真实副作用、网络或凭据的延迟用例做集成验证。
+    // 只读用例已在隔离环境验证；没有对应用例的真实行为会明确记为未自动验证。
+    let integration: ExtensionIntegrationResult | undefined
+    try {
+      integration = await runtime.verifyActiveExtension(install.id, {
+        ...(options.signal ? { signal: options.signal } : {})
+      })
+    } catch (err) {
+      integration = {
+        ok: false,
+        ran: false,
+        id: install.id,
+        version: install.version,
+        checks: [],
+        errors: [err instanceof Error ? err.message : String(err)],
+        verifiedAt: Date.now(),
+        unverified: []
+      }
+    }
+    if (integration.ran && !integration.ok) {
+      try {
+        await runtime.disable(install.id)
+      } catch {
+        /* 集成验证失败时尽量停用；记录失败原因不依赖停用结果 */
+      }
+      const message = `批准后的集成验证失败：${integration.errors.join('；')}`
+      candidate.errors.push(message)
+      recordFailure(message)
+      previousFailure = message
+      if (attempt >= maxAttempts) {
+        return {
+          ok: false,
+          status: 'failed',
+          plan,
+          stage: 'activate',
+          attempts: attempt,
+          candidateDirectory,
+          errors: [message],
+          verification: install.verification,
+          integration,
+          candidates
+        }
+      }
+      continue
+    }
     const descriptors = runtime.describe()
     if (options.refresh) {
       await options.refresh({ extensionId: install.id, version: install.version, descriptors })
     }
     if (options.evolution) {
+      const integrationText = integration?.ran
+        ? '；真实环境集成验证通过'
+        : integration?.unverified?.length
+          ? `；未在安装前 / 自动验证覆盖的真实行为：${integration.unverified.join('；')}`
+          : '；仅验证了声明用例，其余行为由真实任务确认'
       options.evolution.manager.completeEvolution(options.evolution.id, {
         ok: true,
-        verification: `扩展 ${install.id}@${install.version} 已安装、验证并启用`,
+        verification: `扩展 ${install.id}@${install.version} 已安装、验证并启用${integrationText}`,
         candidate: {
           expectedChange: plan.goal,
           installPath: `${install.id}@${install.version}`
@@ -410,6 +463,7 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
       candidateDirectory,
       attempts: attempt,
       verification: verification!,
+      ...(integration ? { integration } : {}),
       descriptors,
       candidates
     }
