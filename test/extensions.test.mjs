@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -23,8 +24,10 @@ import {
   defaultExtensionPolicy,
   detectExtensionSandboxCapabilities,
   parseReflectionOutcome,
+  readExtensionPolicy,
   readExtensionManifest,
   reconcileExtensionGrowthApproval,
+  runtimePolicy,
   runExtensionGrowth,
   runStandaloneSupervisor,
   StandaloneRuntime
@@ -1290,4 +1293,180 @@ test('reflection outcome parser maps model JSON to kernel outcomes and rejects i
       ),
     /acceptanceCriteria/
   )
+})
+
+test('sandbox injects the command / network guard only for granted scopes and validates policy files', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-ext-policy-guard-'))
+  try {
+    const extensionDir = path.join(dir, 'ext')
+    const dataDir = path.join(dir, 'data')
+    const runnerDir = path.join(dir, 'runner')
+    fs.mkdirSync(extensionDir, { recursive: true })
+    fs.mkdirSync(dataDir, { recursive: true })
+    fs.mkdirSync(runnerDir, { recursive: true })
+    const runner = path.join(runnerDir, 'runner.mjs')
+    const guard = path.join(runnerDir, 'extension-guard.mjs')
+    fs.writeFileSync(runner, '// runner')
+    fs.writeFileSync(guard, '// guard')
+    const scopes = [
+      { kind: 'command', scope: 'node', access: 'execute', required: true },
+      { kind: 'network', scope: 'api.example.com', access: 'connect', required: true }
+    ]
+    const built = buildExtensionSandbox({
+      extensionDir,
+      dataDir,
+      runnerFile: runner,
+      grantedScopes: scopes,
+      commandAllowlist: ['node', 'npm test'],
+      networkPolicy: { domains: ['api.example.com'] },
+      guardFile: guard
+    })
+    assert.equal(built.ok, true)
+    assert.ok(built.args.includes('--import'))
+    assert.ok(built.args.includes(fs.realpathSync(guard)))
+    assert.deepEqual(JSON.parse(built.env.ZHILIAO_EXTENSION_GUARD), {
+      commands: ['node', 'npm test'],
+      domains: ['api.example.com']
+    })
+    // 没有授予 command / network 时，即使策略里有更细配置也不预加载守卫。
+    const withoutScopes = buildExtensionSandbox({
+      extensionDir,
+      dataDir,
+      runnerFile: runner,
+      grantedScopes: [],
+      commandAllowlist: ['node'],
+      networkPolicy: { domains: ['api.example.com'] },
+      guardFile: guard
+    })
+    assert.equal(withoutScopes.args.includes('--import'), false)
+    assert.equal(withoutScopes.env.ZHILIAO_EXTENSION_GUARD, undefined)
+    // 代理策略只允许直连代理主机，并通过标准环境变量交给下游库。
+    const proxied = buildExtensionSandbox({
+      extensionDir,
+      dataDir,
+      runnerFile: runner,
+      grantedScopes: [{ kind: 'network', scope: 'any', access: 'connect', required: true }],
+      networkPolicy: { proxy: 'http://127.0.0.1:3128' },
+      guardFile: guard
+    })
+    assert.equal(proxied.env.HTTP_PROXY, 'http://127.0.0.1:3128')
+    assert.equal(proxied.env.HTTPS_PROXY, 'http://127.0.0.1:3128')
+    assert.deepEqual(JSON.parse(proxied.env.ZHILIAO_EXTENSION_GUARD), {
+      proxy: 'http://127.0.0.1:3128'
+    })
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+
+  const home = tmp(t, 'core-ext-policy-file-')
+  const policyFile = path.join(home, 'extension-policy.json')
+  fs.writeFileSync(
+    policyFile,
+    JSON.stringify({
+      formatVersion: 1,
+      enabled: true,
+      autoActivate: true,
+      scopes: [],
+      commandAllowlist: ['node', 'npm test', 'node'],
+      networkPolicy: { domains: ['API.example.com', '*.internal.test'], proxy: 'http://127.0.0.1:3128' }
+    })
+  )
+  const read = readExtensionPolicy(home, path.join(home, 'workspace'))
+  assert.deepEqual(read.commandAllowlist, ['node', 'npm test'])
+  assert.deepEqual(read.networkPolicy, {
+    domains: ['api.example.com', '*.internal.test'],
+    proxy: 'http://127.0.0.1:3128'
+  })
+  const runtime = runtimePolicy(read)
+  assert.deepEqual(runtime.commandAllowlist, ['node', 'npm test'])
+  assert.equal(runtime.networkPolicy.proxy, 'http://127.0.0.1:3128')
+  fs.writeFileSync(policyFile, JSON.stringify({ formatVersion: 1, scopes: [], commandAllowlist: 'node' }))
+  assert.throws(() => readExtensionPolicy(home), /commandAllowlist 必须是数组/)
+  fs.writeFileSync(
+    policyFile,
+    JSON.stringify({ formatVersion: 1, scopes: [], networkPolicy: { proxy: 'socks5://127.0.0.1:1080' } })
+  )
+  assert.throws(() => readExtensionPolicy(home), /只支持 http \/ https/)
+})
+
+test('command allowlist and network domain policy are enforced inside extension subprocesses', async (t) => {
+  const root = tmp(t)
+  const id = 'ext:guarded'
+  const toolEntry = [
+    'export async function createExtension() {',
+    '  return {',
+    '    tools: {',
+    '      run: async (args) => {',
+    '        const cp = await import("node:child_process")',
+    '        try {',
+    '          const r = cp.spawnSync(args.file, args.args, { encoding: "utf8", timeout: 5000 })',
+    '          return { ok: true, content: "SPAWNED:" + String(r.stdout).trim() }',
+    '        } catch (err) { return { ok: true, content: "CMDDENIED:" + err.code } }',
+    '      },',
+    '      get: async (args) => {',
+    '        try {',
+    '          const response = await fetch(args.url)',
+    '          return { ok: true, content: "GOT:" + (await response.text()) }',
+    '        } catch (err) { return { ok: true, content: "NETDENIED:" + err.message } }',
+    '      }',
+    '    }',
+    '  }',
+    '}',
+    ''
+  ].join('\n')
+  const commandScope = { kind: 'command', scope: 'node', access: 'execute', required: true }
+  const networkScope = { kind: 'network', scope: 'any', access: 'connect', required: true }
+  const m = manifest(id, '1.0.0', [
+    contract(id, 'run', { permissions: { scopes: [commandScope], credentials: [] } }),
+    contract(id, 'get', { permissions: { scopes: [networkScope], credentials: [] } })
+  ])
+  m.permissions = { scopes: [commandScope, networkScope], credentials: [] }
+  const source = writeExtension(path.join(root, 'source'), m, toolEntry)
+  const server = http.createServer((request, response) => {
+    response.end('hello')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const port = server.address().port
+  const capabilities = detectExtensionSandboxCapabilities()
+  if (!capabilities.childProcess || !capabilities.network) {
+    t.skip('当前 Node 不支持权限模型下的子进程 / 联网强制')
+    return
+  }
+  const basePolicy = defaultExtensionPolicy(path.join(root, 'workspace'))
+  const makeRuntime = async (name, extra) => {
+    const rt = new ExtensionRuntime({
+      root: path.join(root, name),
+      workspaceRoot: path.join(root, 'workspace'),
+      policy: { ...basePolicy, ...extra }
+    })
+    t.after(() => rt.close())
+    await rt.initialize()
+    assert.equal((await rt.installFromDirectory(source)).ok, true)
+    const activated = await rt.activate(id, { approve: true })
+    assert.equal(activated.ok, true, JSON.stringify(activated))
+    return rt
+  }
+  const runtime = await makeRuntime('state', {
+    commandAllowlist: ['node'],
+    networkPolicy: { domains: ['127.0.0.1'] }
+  })
+  const allowedNode = await registerAndCall(runtime, 'run', {
+    file: 'node',
+    args: ['-e', 'process.stdout.write("ok")']
+  })
+  assert.match(allowedNode.result.content, /SPAWNED:ok/)
+  const deniedShell = await registerAndCall(runtime, 'run', { file: 'sh', args: ['-c', 'echo hi'] })
+  assert.equal(deniedShell.result.content, 'CMDDENIED:ERR_ZHILIAO_COMMAND_NOT_ALLOWED')
+  const allowedFetch = await registerAndCall(runtime, 'get', { url: `http://127.0.0.1:${port}/` })
+  assert.equal(allowedFetch.result.content, 'GOT:hello')
+  const deniedFetch = await registerAndCall(runtime, 'get', { url: `http://localhost:${port}/` })
+  assert.match(deniedFetch.result.content, /^NETDENIED:/)
+
+  // 只允许直连代理主机：目标不是代理时守卫拒绝。
+  const proxied = await makeRuntime('state-proxy', {
+    networkPolicy: { proxy: `http://127.0.0.1:${port}` }
+  })
+  const directDenied = await registerAndCall(proxied, 'get', { url: `http://localhost:${port}/` })
+  assert.match(directDenied.result.content, /^NETDENIED:/)
 })

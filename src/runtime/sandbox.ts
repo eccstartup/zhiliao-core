@@ -14,6 +14,27 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { HandPermissionScope } from '../extensions/types.js'
 
+/**
+ * 宿主可配置的更细网络策略。
+ *
+ * - `domains`：允许连接的主机名 / IP / `*.example.com` / `.example.com`；
+ *   未设置表示不额外收窄（沿用已授权的 network 范围），空数组拒绝全部。
+ * - `proxy`：只允许直连这个代理主机 / 端口，并通过标准代理环境变量告诉
+ *   扩展下游库走代理；域名过滤由代理负责。两项同时设置时以 `proxy` 为准。
+ */
+export interface ExtensionNetworkPolicy {
+  domains?: string[]
+  proxy?: string
+}
+
+export interface ExtensionCommandPolicy {
+  /**
+   * 允许的可执行文件名或前缀（例如 `node`、`npm test`、`bash scripts/package.sh`）。
+   * 未设置表示不额外收窄（沿用已授权的 command 范围），空数组拒绝全部。
+   */
+  allow?: string[]
+}
+
 export interface ExtensionSandboxCapabilities {
   /** Node 权限模型是否存在。 */
   permissionModel: boolean
@@ -56,6 +77,12 @@ export interface ExtensionSandboxOptions {
   capabilities?: ExtensionSandboxCapabilities
   /** 明确允许“声明了但当前 Node 不能强制”的权限；默认 false。 */
   allowUnenforcedPermissions?: boolean
+  /** 命令范围里的更细白名单；仅在 grantedScopes 含 command 时生效。 */
+  commandAllowlist?: string[]
+  /** 网络范围里的更细域名 / 代理策略；仅在 grantedScopes 含 network 时生效。 */
+  networkPolicy?: ExtensionNetworkPolicy
+  /** 宿主生成并挂载的策略守卫文件；配置了更细策略时作为 --import 预加载。 */
+  guardFile?: string
   /** 额外环境变量（不应包含凭据值；凭据经 init 消息按授权传递）。 */
   env?: Record<string, string>
 }
@@ -128,6 +155,7 @@ export function buildExtensionSandbox(options: ExtensionSandboxOptions): Extensi
   let needsChildProcess = false
   let needsFilesystem = false
   const unenforced: string[] = []
+  const proxyUrl = options.networkPolicy?.proxy?.trim()
 
   for (const scope of options.grantedScopes) {
     if (scope.kind === 'filesystem') {
@@ -198,6 +226,34 @@ export function buildExtensionSandbox(options: ExtensionSandboxOptions): Extensi
   env['TMPDIR'] = dataDir
   env['ZHILIAO_EXTENSION_DATA_DIR'] = dataDir
   env['ZHILIAO_EXTENSION_SANDBOX'] = capabilities.permissionModel ? '1' : '0'
+  // 更细的命令 / 网络策略：只在对应范围真的被授予时注入守卫，
+  // 由它在扩展模块加载前收窄 child_process / net 的公开入口。
+  const commandPolicy = Array.isArray(options.commandAllowlist)
+    ? options.commandAllowlist.map((value) => String(value).trim()).filter(Boolean)
+    : undefined
+  const domains = Array.isArray(options.networkPolicy?.domains)
+    ? options.networkPolicy!.domains.map((value) => String(value).trim()).filter(Boolean)
+    : undefined
+  const hasCommandPolicy = needsChildProcess && commandPolicy !== undefined
+  const hasNetworkPolicy = needsNetwork && (domains !== undefined || Boolean(proxyUrl))
+  if ((hasCommandPolicy || hasNetworkPolicy) && options.guardFile) {
+    const guardFile = canonicalPath(options.guardFile)
+    addUnique(read, guardFile)
+    args.push('--import', guardFile)
+    env['ZHILIAO_EXTENSION_GUARD'] = JSON.stringify({
+      ...(hasCommandPolicy ? { commands: commandPolicy } : {}),
+      ...(hasNetworkPolicy ? { domains } : {}),
+      ...(hasNetworkPolicy && proxyUrl ? { proxy: proxyUrl } : {})
+    })
+  }
+  if (hostNeedsNetworkProxy(needsNetwork, proxyUrl)) {
+    // 只允许直连代理主机由守卫执行；这里把标准代理变量交给遵循它们的库。
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      env[key] = proxyUrl!
+    }
+    env['NO_PROXY'] = ''
+    env['no_proxy'] = ''
+  }
   for (const [key, value] of Object.entries(options.env ?? {})) env[key] = value
 
   return {
@@ -210,5 +266,15 @@ export function buildExtensionSandbox(options: ExtensionSandboxOptions): Extensi
       network: Boolean(capabilities.permissionModel && capabilities.network && needsNetwork),
       childProcess: Boolean(capabilities.permissionModel && capabilities.childProcess && needsChildProcess)
     }
+  }
+}
+
+function hostNeedsNetworkProxy(needsNetwork: boolean, proxyUrl: string | undefined): boolean {
+  if (!needsNetwork || !proxyUrl) return false
+  try {
+    const parsed = new URL(proxyUrl)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
   }
 }

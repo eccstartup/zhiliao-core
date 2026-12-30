@@ -304,11 +304,12 @@ export async function createExtension(context) {
 
 运行时行为与边界：
 
-- 扩展在独立 Node 子进程运行，宿主用 Node 权限模型限制文件范围 / 联网 / 子进程，并限制内存、调用超时与进程崩溃隔离；`console` / `stdout` 输出转成日志，不进入协议。
+- 扩展在独立 Node 子进程运行，宿主用 Node 权限模型（Node 26+）限制文件范围 / 联网 / 子进程，并限制内存、调用超时与进程崩溃隔离；`console` / `stdout` 输出转成日志，不进入协议。
 - 权限边界由 `extension-policy.json`（默认在工作区读写范围内自动启用，`autoGrow` 默认开）和每次显式批准决定；超出预授权的扩展返回 `needs_approval` 并列出缺少范围，不会自行授予。凭据只声明名称，值由宿主在调用时提供。
+- 更细的权限可以由宿主在 `extension-policy.json` 里收窄：`commandAllowlist` 只允许指定的可执行文件名或前缀（例如 `node`、`npm test`、`bash scripts/package.sh`，空数组拒绝全部），`networkPolicy.domains` 只允许指定的主机名 / IP / `*.example.com` 通配，`networkPolicy.proxy` 只允许直连指定代理并设置标准代理环境变量。守卫在扩展模块加载前包住 `child_process` / `net` 的公开入口，命令、域名或代理不在策略内会以 `ERR_ZHILIAO_COMMAND_NOT_ALLOWED` / `ERR_ZHILIAO_NETWORK_NOT_ALLOWED` 失败；没有配置这些字段时沿用已授权的整个命令 / 网络范围。
 - 默认服务向每个最小任务提供内核代码能力包：只在自己的工作区读写 / 打补丁 / 验证，命令按白名单执行、默认不联网（可用 `codeExecution` 收窄或关闭）。
 - 默认服务会在空闲时按内核的反思触发 / 预算形成意图与演化目标；第 4 层（可执行扩展代码）目标会进入「作者 → 工作区写入 → 隔离验证 → 安装启用 → 刷新自我模型」的获取闭环，下次任务即可使用。
-- 安全边界：Node 权限模型不能强制的权限默认拒绝启用；`command` 范围没有逐命令白名单；隔离验证只运行只读用例；第三方 hooks 不执行。更多实现细节见 [架构文档](docs/ARCHITECTURE.md)。
+- 安全边界：Node 权限模型不能强制的权限默认拒绝启用；白名单守卫是进程内的策略层，不是系统级沙箱；隔离验证只运行只读用例；第三方 hooks 不执行。更多实现细节见 [架构文档](docs/ARCHITECTURE.md)。
 
 ## 开发
 

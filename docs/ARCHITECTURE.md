@@ -155,9 +155,9 @@ zhiliao-core 是一个可嵌入、可自生长的智能体内核。它负责「�
 - 每个活动扩展在独立 Node 子进程中运行，使用 Node 权限模型限制文件范围、联网与子进程，并限制内存（默认 256 MB）、启动/调用超时、并发（默认 1）与崩溃隔离；`console` / `stdout` 输出转为日志，不进入协议。
 - 扩展工具投影成 `CapabilityDescriptor` / `ToolSpec` 后交给内核注册；宿主用真实安装、可用、授权事实覆盖 `readiness`。
 
-权限边界由 `extension-policy.json` 和每次显式批准共同决定：默认只预授权工作区读写与扩展自身数据范围，`autoActivate`、`autoGrow` 默认开启；超出预授权的操作返回 `needs_approval` 并列出缺少范围，不会自行授予。凭据只声明名称，值由宿主在调用时提供，不写进环境或命令行。Node 权限模型无法强制的权限默认拒绝启用（`allowUnenforcedPermissions` 需宿主显式打开）。
+权限边界由 `extension-policy.json` 和每次显式批准共同决定：默认只预授权工作区读写与扩展自身数据范围，`autoActivate`、`autoGrow` 默认开启；超出预授权的操作返回 `needs_approval` 并列出缺少范围，不会自行授予。凭据只声明名称，值由宿主在调用时提供，不写进环境或命令行。Node 权限模型无法强制的权限默认拒绝启用（`allowUnenforcedPermissions` 需宿主显式打开）。宿主还可以用 `commandAllowlist` 收窄已授权的命令范围、用 `networkPolicy.domains` / `networkPolicy.proxy` 收窄已授权的网络范围：运行时会生成并在扩展子进程里用 `--import` 预加载策略守卫，在扩展模块加载前包住 `child_process` / `net` 的公开入口；策略从环境变量传入并保存在闭包里，未配置时行为不变。
 
-已知限制：`command` 范围没有逐命令白名单；Node 权限模型不是系统级沙箱；第三方 hooks 与任意主进程代码不开放。
+已知限制：白名单守卫只覆盖 Node 的公开模块入口，不是操作系统级过滤；`--allow-net` / `--allow-child-process` 仍是布尔开关，需要操作系统级隔离时应由宿主提供更强沙箱；第三方 hooks 与任意主进程代码不开放。
 
 ## 8. 常驻服务、租约与监督
 

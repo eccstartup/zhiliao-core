@@ -6,6 +6,7 @@
  */
 
 export * from './extension-runner-source.js'
+export * from './extension-guard-source.js'
 export * from './sandbox.js'
 export * from './extension-runtime.js'
 export * from './growth.js'

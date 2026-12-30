@@ -8,7 +8,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { HandPermissionScope } from '../extensions/types.js'
-import { defaultExtensionPolicy, type ExtensionPermissionPolicy } from './extension-runtime.js'
+import {
+  defaultExtensionPolicy,
+  type ExtensionPermissionPolicy
+} from './extension-runtime.js'
+import type { ExtensionNetworkPolicy } from './sandbox.js'
 
 export const EXTENSION_POLICY_FILENAME = 'extension-policy.json'
 
@@ -49,6 +53,61 @@ function validateScopes(value: unknown): HandPermissionScope[] {
   return scopes
 }
 
+function validateCommandAllowlist(value: unknown): string[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value)) throw new Error('extension-policy.json 的 commandAllowlist 必须是数组')
+  return [
+    ...new Set(
+      value
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.trim())
+        .filter(Boolean)
+    )
+  ]
+}
+
+function validateNetworkPolicy(value: unknown): ExtensionNetworkPolicy | undefined {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('extension-policy.json 的 networkPolicy 必须是对象')
+  }
+  const raw = value as Record<string, unknown>
+  const policy: ExtensionNetworkPolicy = {}
+  if (raw['domains'] !== undefined) {
+    if (!Array.isArray(raw['domains'])) {
+      throw new Error('networkPolicy.domains 必须是数组')
+    }
+    policy.domains = [
+      ...new Set(
+        raw['domains']
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    ]
+  }
+  if (raw['proxy'] !== undefined) {
+    if (typeof raw['proxy'] !== 'string' || !raw['proxy'].trim()) {
+      throw new Error('networkPolicy.proxy 必须是代理 URL')
+    }
+    const proxy = raw['proxy'].trim()
+    let parsed: URL
+    try {
+      parsed = new URL(proxy)
+    } catch {
+      throw new Error('networkPolicy.proxy 不是有效的 URL')
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('networkPolicy.proxy 只支持 http / https 代理')
+    }
+    policy.proxy = proxy
+  }
+  if (policy.domains === undefined && policy.proxy === undefined) {
+    throw new Error('networkPolicy 至少需要 domains 或 proxy')
+  }
+  return policy
+}
+
 /** 读取配置；文件不存在时写一份默认边界并返回。配置损坏时抛错，不悄悄扩大授权。 */
 export function readExtensionPolicy(home: string, workspaceRoot?: string): ExtensionPolicyFile {
   const file = extensionPolicyPath(home)
@@ -80,6 +139,12 @@ export function readExtensionPolicy(home: string, workspaceRoot?: string): Exten
       ? { credentialValues: { ...raw.credentialValues } }
       : {}),
     ...(raw.env && typeof raw.env === 'object' ? { env: { ...raw.env } } : {}),
+    ...(raw.commandAllowlist !== undefined
+      ? { commandAllowlist: validateCommandAllowlist(raw.commandAllowlist) }
+      : {}),
+    ...(raw.networkPolicy !== undefined
+      ? { networkPolicy: validateNetworkPolicy(raw.networkPolicy) }
+      : {}),
     allowUnenforcedPermissions: raw.allowUnenforcedPermissions === true
   }
 }
@@ -92,6 +157,10 @@ export function runtimePolicy(policy: ExtensionPolicyFile): ExtensionPermissionP
     scopes: policy.scopes,
     ...(policy.credentialValues ? { credentialValues: policy.credentialValues } : {}),
     ...(policy.env ? { env: policy.env } : {}),
+    ...(policy.commandAllowlist !== undefined
+      ? { commandAllowlist: [...policy.commandAllowlist] }
+      : {}),
+    ...(policy.networkPolicy ? { networkPolicy: { ...policy.networkPolicy } } : {}),
     allowUnenforcedPermissions: policy.allowUnenforcedPermissions === true
   }
 }

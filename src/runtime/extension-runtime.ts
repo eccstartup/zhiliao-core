@@ -37,10 +37,12 @@ import { projectToolSpec } from '../self/contract.js'
 import type { ToolContext, ToolRegistry } from '../registry.js'
 import type { ToolResult } from '../types.js'
 import { EXTENSION_RUNNER_FILENAME, EXTENSION_RUNNER_SOURCE } from './extension-runner-source.js'
+import { EXTENSION_GUARD_FILENAME, EXTENSION_GUARD_SOURCE } from './extension-guard-source.js'
 import {
   buildExtensionSandbox,
   canonicalPath,
   detectExtensionSandboxCapabilities,
+  type ExtensionNetworkPolicy,
   type ExtensionSandboxCapabilities
 } from './sandbox.js'
 
@@ -57,6 +59,13 @@ export interface ExtensionPermissionPolicy {
   credentialValues?: Record<string, string>
   /** 传给扩展进程的额外环境变量。 */
   env?: Record<string, string>
+  /**
+   * `command` 范围里的可执行白名单：文件名或前缀（例如 `node`、`npm test`）。
+   * 未设置表示沿用整个 command 范围；空数组拒绝所有子进程。
+   */
+  commandAllowlist?: string[]
+  /** `network` 范围里的域名 / 代理策略；未设置表示沿用整个 network 范围。 */
+  networkPolicy?: ExtensionNetworkPolicy
   /** 明确允许当前 Node 无法强制的权限；默认 false。 */
   allowUnenforcedPermissions?: boolean
 }
@@ -471,6 +480,7 @@ export class ExtensionRuntime {
   readonly root: string
   readonly stateFile: string
   readonly runnerFile: string
+  readonly guardFile: string
   readonly workspaceRoot?: string
   private readonly clock: () => number
   private readonly logger: (message: string) => void
@@ -493,6 +503,7 @@ export class ExtensionRuntime {
     this.root = path.resolve(options.root)
     this.stateFile = path.join(this.root, 'state.json')
     this.runnerFile = path.join(this.root, 'runner', EXTENSION_RUNNER_FILENAME)
+    this.guardFile = path.join(this.root, 'runner', EXTENSION_GUARD_FILENAME)
     this.workspaceRoot = options.workspaceRoot ? path.resolve(options.workspaceRoot) : undefined
     this.clock = options.clock ?? (() => Date.now())
     this.logger = options.logger ?? (() => undefined)
@@ -549,6 +560,8 @@ export class ExtensionRuntime {
     this.ensureDir(path.dirname(this.runnerFile))
     const existing = fs.existsSync(this.runnerFile) ? fs.readFileSync(this.runnerFile, 'utf8') : undefined
     if (existing !== EXTENSION_RUNNER_SOURCE) atomicWrite(this.runnerFile, EXTENSION_RUNNER_SOURCE)
+    const existingGuard = fs.existsSync(this.guardFile) ? fs.readFileSync(this.guardFile, 'utf8') : undefined
+    if (existingGuard !== EXTENSION_GUARD_SOURCE) atomicWrite(this.guardFile, EXTENSION_GUARD_SOURCE)
   }
 
   /** 初始化：写 runner、清理僵尸临时目录、恢复状态里标记为启用的扩展。 */
@@ -611,13 +624,24 @@ export class ExtensionRuntime {
   get policySnapshot(): ExtensionPermissionPolicy {
     return {
       ...this.policy,
-      scopes: cloneScopes(this.policy.scopes)
+      scopes: cloneScopes(this.policy.scopes),
+      ...(this.policy.networkPolicy
+        ? { networkPolicy: { ...this.policy.networkPolicy } }
+        : {}),
+      ...(this.policy.commandAllowlist
+        ? { commandAllowlist: [...this.policy.commandAllowlist] }
+        : {})
     }
   }
 
   /** 宿主 / 用户修改预授权范围（例如设置变化）。不影响已授予的显式记录。 */
   setPolicy(policy: ExtensionPermissionPolicy): void {
-    this.policy = { ...policy, scopes: cloneScopes(policy.scopes) }
+    this.policy = {
+      ...policy,
+      scopes: cloneScopes(policy.scopes),
+      ...(policy.networkPolicy ? { networkPolicy: { ...policy.networkPolicy } } : {}),
+      ...(policy.commandAllowlist ? { commandAllowlist: [...policy.commandAllowlist] } : {})
+    }
   }
 
   policyFor(options?: ExtensionPermissionPolicy): ExtensionPermissionPolicy {
@@ -726,6 +750,9 @@ export class ExtensionRuntime {
         memoryMb: manifest.limits?.memoryMb ?? this.defaultLimits.memoryMb,
         capabilities: this.capabilities,
         allowUnenforcedPermissions: true,
+        commandAllowlist: policy.commandAllowlist,
+        networkPolicy: policy.networkPolicy,
+        guardFile: this.guardFile,
         env: policy.env
       })
       if (!sandbox.ok) throw new Error(sandbox.reason ?? '无法创建验证环境')
@@ -1072,6 +1099,9 @@ export class ExtensionRuntime {
       memoryMb: manifest.limits?.memoryMb ?? this.defaultLimits.memoryMb,
       capabilities: this.capabilities,
       allowUnenforcedPermissions: policy.allowUnenforcedPermissions === true,
+      commandAllowlist: policy.commandAllowlist,
+      networkPolicy: policy.networkPolicy,
+      guardFile: this.guardFile,
       env: policy.env
     })
     if (!sandbox.ok) {
