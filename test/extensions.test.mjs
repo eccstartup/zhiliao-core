@@ -1646,3 +1646,15 @@ test('host-configured file event source wakes the service instead of waiting for
     .map((line) => JSON.parse(line))
   assert.ok(events.some((event) => event.type === 'trigger' && String(event.detail).includes('watched.txt')))
 })
+
+test('extension manifest rejects unsafe or unsupported icon paths', () => {
+  const good = helloManifest()
+  good.icon = 'icons/logo.png'
+  assert.equal(validateExtensionManifest(good).ok, true)
+  const badPath = helloManifest()
+  badPath.icon = '../logo.png'
+  assert.equal(validateExtensionManifest(badPath).ok, false)
+  const badType = helloManifest()
+  badType.icon = 'logo.exe'
+  assert.equal(validateExtensionManifest(badType).ok, false)
+})

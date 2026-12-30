@@ -74,6 +74,8 @@ export interface ExtensionManifest {
   version: string
   description: string
   publisher?: string
+  /** 可选图标：相对扩展根目录的 png / svg / webp / jpeg，宿主展示时会限制大小。 */
+  icon?: string
   runtime: ExtensionRuntimeDeclaration
   /** 扩展级权限边界；应覆盖所有工具声明的必需权限。 */
   permissions: HandPermissions
@@ -355,6 +357,13 @@ export function validateExtensionManifest(value: unknown): HandValidationResult 
           push('error', `checks[${i}].expectOk`, 'expectOk 必须是布尔值')
         }
       }
+    }
+  }
+  if (m.icon !== undefined) {
+    if (typeof m.icon !== 'string' || !isSafeExtensionPath(m.icon)) {
+      push('error', 'icon', 'icon 必须是扩展根目录内的安全相对路径')
+    } else if (!/\.(png|svg|webp|jpe?g)$/i.test(m.icon)) {
+      push('error', 'icon', 'icon 只支持 png / svg / webp / jpeg')
     }
   }
   if (m.notes !== undefined && typeof m.notes !== 'string') push('error', 'notes', 'notes 必须是字符串')
