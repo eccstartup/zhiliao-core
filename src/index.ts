@@ -9,6 +9,7 @@ export * from './standalone.js'
 export * from './memory.js'
 export * from './files.js'
 export * from './pack.js'
+export * from './kernel.js'
 
 export * from './capability/index.js'
 export * from './self/index.js'
