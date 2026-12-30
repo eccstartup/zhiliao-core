@@ -311,6 +311,14 @@ export async function createExtension(context) {
 - 默认服务会在空闲时按内核的反思触发 / 预算形成意图与演化目标；第 4 层（可执行扩展代码）目标会进入「作者 → 工作区写入 → 隔离验证 → 安装启用 → 刷新自我模型」的获取闭环，下次任务即可使用。
 - 安全边界：Node 权限模型不能强制的权限默认拒绝启用；白名单守卫是进程内的策略层，不是系统级沙箱；隔离验证只运行只读用例；第三方 hooks 不执行。更多实现细节见 [架构文档](docs/ARCHITECTURE.md)。
 
+## 自更新内核、客户端 API 与事件源
+
+- **内核版本槽与自更新**：`src/self/kernel-update.ts` 是内核自更新的权威状态机：清单校验、逐文件哈希、本机 Ed25519 签名 / 验签、`current / stable / candidate / slots`、观察期提升与回滚；`src/kernel.ts` 声明宿主 API 版本、兼容常量与 `runKernelSelfCheck()`。`tools/kernel-builder.mjs` 用随应用携带的 TypeScript 工具链编译源码、运行全部测试并生成清单；桌面应用把源码、测试、Node 26、TypeScript 与构建器作为 `Resources/kernel` 发布，稳定引导按 userData 版本槽加载可替换内核，不要求开发仓库路径。宿主只需在引导阶段内联一份固定副本，坏内核无法破坏回退。
+- **认证本地客户端 API**：`zhiliao-core service` 默认开启仅绑定 `127.0.0.1` 的 HTTP API（`ZHILIAO_CLIENT_API=0` 关闭，`ZHILIAO_CLIENT_API_PORT` 指定端口）。端点 / bearer token 写在 `runtime/client-api.json`（0600），提供 `GET /v1/status`、`GET /v1/events?since=&limit=`、`POST /v1/control {"action":"stop","reason":"user"|"shutdown"}`；没有任意任务 / 模型 / 扩展安装入口，客户端断开 / 重连不影响服务。
+- **事件源唤醒**：`StandaloneRuntime` 支持 `eventSources: { watchPaths, debounceMs }`，CLI 用 `ZHILIAO_WATCH_PATHS`；文件 / 目录变化只提前唤醒正常 tick，仍受同一权限、预算和单执行者约束。
+- **扩展运行时增强**：按扩展 id 隔离的凭据注入（`credentialValuesByExtension`）、按工具停用投影（`disabledTools`）、协作取消（`cancel` 消息 / `context.signal`）、有界进度（`context.progress`，每次调用最多 200 条）与 `partial` 结果；安装前只跑只读无副作用用例，写入 / 网络 / 凭据用例在批准后由 `verifyActiveExtension` 在真实环境运行并记录未自动验证行为。缺少凭据的扩展保持停用并标记 `needs-config`。
+- **反思与获取预算**：反思触发支持 `manual`；桌面宿主对第 4 层扩展获取的作者模型调用单独按每日调用次数 / token / 费用预算计量并记录每次 usage。
+
 ## 开发
 
 ```sh
