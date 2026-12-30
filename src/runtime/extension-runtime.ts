@@ -73,6 +73,8 @@ export interface ExtensionPermissionPolicy {
   networkPolicy?: ExtensionNetworkPolicy
   /** 明确允许当前 Node 无法强制的权限；默认 false。 */
   allowUnenforcedPermissions?: boolean
+  /** 按扩展 id 停用的工具名；工具开关只影响投影，不改变扩展权限 / 审批边界。 */
+  disabledTools?: Record<string, string[]>
 }
 
 /** 默认最小运行时预授权的范围：自己的运行目录与宿主工作区（读写）。 */
@@ -1601,11 +1603,13 @@ export class ExtensionRuntime {
       if (view.record.status !== 'active' || !this.children.has(view.id)) continue
       const manifest = view.manifest
       if (!manifest) continue
+      const disabledTools = new Set(this.policy.disabledTools?.[view.id] ?? [])
       for (let i = 0; i < manifest.tools.length; i++) {
         const declaration = manifest.tools[i]!
         const contract = view.contracts[i]!
         const toolName = contract.tool?.name
         if (!toolName) continue
+        if (disabledTools.has(toolName)) continue
         const existing = this.toolMap.get(toolName)
         if (existing && existing.extensionId !== view.id) continue
         if (attachment.registry.has(toolName)) {
