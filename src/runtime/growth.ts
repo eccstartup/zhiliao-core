@@ -14,6 +14,7 @@ import type { ExtensionAcquisitionPlan } from '../self/extension-growth.js'
 import type { HandPermissionScope } from '../extensions/types.js'
 import { isSafeExtensionPath } from '../extensions/types.js'
 import type { EvolutionManager } from '../self/reflection.js'
+import type { SelfEvolutionRecord } from '../self/continuity.js'
 import { createNodeCodeWorkspaceHost } from '../code/node-host.js'
 import type { Model } from '../session.js'
 import type { SourceMessage } from '../routerplusClient.js'
@@ -332,10 +333,26 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
       }
       continue
     }
-    const activation = install.activation
+    // 安装动作可能因为宿主策略 autoActivate=false 而没有尝试启用。
+    // 自生长仍要按同一权限边界显式尝试一次：预授权范围内启用，缺权限就停下。
+    const activation =
+      install.activation ??
+      (await runtime.activate(install.id, {
+        version: install.version,
+        approve: options.approveNewPermissions === true
+      }))
     if (!activation || !activation.ok) {
       if (activation && !activation.ok && (activation.code === 'needs_approval' || activation.code === 'missing_credential')) {
-        // 这是权限边界，不是代码失败：保留已安装候选，停下来说明需要什么。
+        // 这是权限边界，不是代码失败：保留已安装候选，退回待定并说明需要什么。
+        if (options.evolution) {
+          options.evolution.manager.waitForApproval(options.evolution.id, {
+            reason: activation.reason,
+            extensionId: install.id,
+            missing: (activation.missing ?? []).map(
+              (scope) => `${scope.kind}:${scope.scope}:${scope.access}`
+            )
+          })
+        }
         return {
           ok: false,
           status: 'needs-approval',
@@ -407,6 +424,51 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
     ...(candidateDirectory ? { candidateDirectory } : {}),
     errors: [previousFailure ?? '未知失败'],
     candidates
+  }
+}
+
+export interface ExtensionGrowthApprovalReconciliation {
+  ok: boolean
+  extensionId?: string
+  version?: string
+  reason?: string
+}
+
+/**
+ * 用户 / 宿主补齐权限或凭据后，用运行时真实状态把等待中的演化结算为成功。
+ * 只认实际 active 的扩展，不因为批准动作本身或模型自述而记成功。
+ */
+export function reconcileExtensionGrowthApproval(options: {
+  runtime: ExtensionRuntime
+  manager: EvolutionManager
+  evolution: SelfEvolutionRecord
+}): ExtensionGrowthApprovalReconciliation {
+  const pending = options.evolution.pendingApproval
+  if (!pending?.extensionId) return { ok: false, reason: '没有等待授权的扩展' }
+  if (options.evolution.status === 'succeeded' || options.evolution.status === 'abandoned') {
+    return { ok: false, extensionId: pending.extensionId, reason: '演化目标已结束' }
+  }
+  const summary = options.runtime.list().find((item) => item.id === pending.extensionId)
+  if (!summary || !summary.enabled || summary.status !== 'active') {
+    return { ok: false, extensionId: pending.extensionId, reason: '扩展尚未启用' }
+  }
+  const version = summary.activeVersion ?? summary.version ?? 'unknown'
+  try {
+    options.manager.completeEvolution(options.evolution.id, {
+      ok: true,
+      verification: `扩展 ${pending.extensionId}@${version} 已由用户 / 宿主授权并启用`,
+      candidate: {
+        expectedChange: options.evolution.expectedEffect ?? options.evolution.title,
+        installPath: `${pending.extensionId}@${version}`
+      }
+    })
+    return { ok: true, extensionId: pending.extensionId, version }
+  } catch (err) {
+    return {
+      ok: false,
+      extensionId: pending.extensionId,
+      reason: `记录授权结果失败：${err instanceof Error ? err.message : String(err)}`
+    }
   }
 }
 

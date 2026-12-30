@@ -24,6 +24,7 @@ import {
   detectExtensionSandboxCapabilities,
   parseReflectionOutcome,
   readExtensionManifest,
+  reconcileExtensionGrowthApproval,
   runExtensionGrowth,
   runStandaloneSupervisor,
   StandaloneRuntime
@@ -697,6 +698,48 @@ test('growth loop retries with the real verification failure and then succeeds',
   assert.ok(record.failureReasons.length >= 1)
 })
 
+test('growth loop activates within preauthorized scope when the host sets autoActivate=false', async (t) => {
+  const root = tmp(t)
+  const id = 'ext:explicit-activate'
+  const workspaceRoot = path.join(root, 'workspace')
+  const runtime = new ExtensionRuntime({
+    root: path.join(root, 'state'),
+    workspaceRoot,
+    policy: { ...defaultExtensionPolicy(workspaceRoot), autoActivate: false }
+  })
+  t.after(() => runtime.close())
+  const store = new SelfStateStore(path.join(root, 'self'))
+  store.initialize({ id: 'main', name: '知了', purpose: '测试显式启用' })
+  const manager = new EvolutionManager({ store })
+  const evolution = manager.createEvolution({
+    title: '在自动启用关闭时仍能获取工具',
+    rung: 4,
+    evidence: [{ summary: '任务需要但当前没有工具' }],
+    expectedEffect: '获得问候工具',
+    acceptanceCriteria: ['工具可用']
+  })
+  const plan = buildExtensionAcquisitionPlan({ evolution })
+  assert.equal(plan.ok, true)
+  const author = async () => {
+    const m = helloManifest(id, '1.0.0')
+    return {
+      files: [
+        { path: 'manifest.json', content: JSON.stringify(m, null, 2) },
+        { path: 'main.mjs', content: helloEntry('explicit') }
+      ]
+    }
+  }
+  const result = await runExtensionGrowth({
+    plan: plan.plan,
+    runtime,
+    author,
+    evolution: { manager, id: evolution.id }
+  })
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(runtime.list()[0].status, 'active')
+  assert.equal(manager.get(evolution.id).status, 'succeeded')
+})
+
 test('growth loop stops and reports needed permissions instead of granting them itself', async (t) => {
   const root = tmp(t)
   const id = 'ext:needs-net'
@@ -717,7 +760,19 @@ test('growth loop stops and reports needed permissions instead of granting them 
   assert.equal(result.missing[0].kind, 'network')
   assert.equal(runtime.list()[0].status, 'installed')
   const record = manager.get(evolution.id)
-  assert.notEqual(record.status, 'succeeded')
+  assert.equal(record.status, 'accepted')
+  assert.equal(record.pendingApproval?.extensionId, id)
+  assert.equal(record.pendingApproval?.missing?.[0], 'network:api.example.com:connect')
+  // 用户明确批准后，用运行时的真实 active 状态结算演化目标。
+  const activation = await runtime.activate(id, { approve: true })
+  assert.equal(activation.ok, true, JSON.stringify(activation))
+  const reconciled = reconcileExtensionGrowthApproval({
+    runtime,
+    manager,
+    evolution: manager.get(evolution.id)
+  })
+  assert.equal(reconciled.ok, true, JSON.stringify(reconciled))
+  assert.equal(manager.get(evolution.id).status, 'succeeded')
 })
 
 test('model author prompt is bounded JSON and parses fenced output', async () => {
@@ -1052,6 +1107,49 @@ test('standalone runtime grows an extension from a pending evolution and uses it
   assert.ok(status.extensions.some((item) => item.id === id && item.status === 'active'))
   const record = manager.get(evolution.id)
   assert.equal(record.status, 'succeeded')
+})
+
+test('standalone runtime resumes an interrupted rung-4 evolution after restart', async (t) => {
+  const root = tmp(t)
+  const id = 'ext:resumed'
+  const store = new SelfStateStore(path.join(root, 'self'))
+  store.initialize({ id: 'main', name: '知了', purpose: '测试中断恢复' })
+  const manager = new EvolutionManager({ store })
+  const evolution = manager.createEvolution({
+    title: '恢复被中断的扩展获取',
+    rung: 4,
+    evidence: [{ summary: '上次获取在完成前退出' }],
+    expectedEffect: '重新取得问候工具',
+    acceptanceCriteria: ['扩展工具安装并可用']
+  })
+  manager.startEvolution(evolution.id)
+  assert.equal(manager.get(evolution.id).status, 'executing')
+  let authors = 0
+  const author = async () => {
+    authors += 1
+    const m = helloManifest(id, '1.0.0')
+    return {
+      files: [
+        { path: 'manifest.json', content: JSON.stringify(m, null, 2) },
+        { path: 'main.mjs', content: helloEntry('resumed') }
+      ]
+    }
+  }
+  const model = async () => ({ text: '等待能力', toolCalls: [] })
+  const service = new StandaloneRuntime({
+    home: root,
+    model,
+    goal: '继续上次的扩展获取',
+    maxRounds: 1,
+    intervalMs: 1,
+    maxTicks: 1,
+    growth: { enabled: true, author }
+  })
+  const started = await service.start()
+  assert.equal(started.ok, true, JSON.stringify(started))
+  assert.equal(authors, 1)
+  assert.equal(manager.get(evolution.id).status, 'succeeded')
+  assert.equal(StandaloneRuntime.readStatus(root).lastGrowth.status, 'activated')
 })
 
 test('standalone runtime reflects on a stalled commitment, plans an extension and grows it', async (t) => {

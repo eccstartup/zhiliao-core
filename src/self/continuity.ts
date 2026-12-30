@@ -91,6 +91,16 @@ export interface SelfEvolutionRecord {
   failureReasons: string[]
   candidate?: SelfCandidateVersion
   verification?: string
+  /**
+   * 扩展已安装但启用仍缺权限 / 凭据时暂停在这里：
+   * 退回 accepted，保留缺什么，等用户 / 宿主决定后再结算。
+   */
+  pendingApproval?: {
+    at: number
+    reason: string
+    extensionId?: string
+    missing?: string[]
+  }
   createdAt: number
   updatedAt: number
   decidedBy: string

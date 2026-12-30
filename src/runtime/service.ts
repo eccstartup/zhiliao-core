@@ -37,7 +37,7 @@ import {
   type ExtensionPermissionPolicy,
   type ExtensionSummary
 } from './extension-runtime.js'
-import { runExtensionGrowth, type ExtensionAuthor } from './growth.js'
+import { reconcileExtensionGrowthApproval, runExtensionGrowth, type ExtensionAuthor } from './growth.js'
 import { createModelReflector } from './reflection.js'
 
 export const STANDALONE_RUNTIME_STATUS_FORMAT_VERSION = 1
@@ -505,10 +505,41 @@ export class StandaloneRuntime {
     const manager = new EvolutionManager({ store })
     for (const evolution of read.state.evolutions) {
       if (evolution.rung !== 4) continue
-      if (evolution.status !== 'proposed' && evolution.status !== 'accepted') continue
+      if (evolution.pendingApproval?.extensionId) {
+        const reconciled = reconcileExtensionGrowthApproval({
+          runtime: this.extensions,
+          manager,
+          evolution
+        })
+        if (reconciled.ok) {
+          this.status.lastGrowth = {
+            at: Date.now(),
+            planId: evolution.id,
+            status: 'activated',
+            ...(reconciled.extensionId ? { extensionId: reconciled.extensionId } : {})
+          }
+          this.emit({
+            type: 'growth',
+            at: Date.now(),
+            detail: `${evolution.title} → 已由用户授权并启用 ${reconciled.extensionId ?? '扩展'}`,
+            data: { evolutionId: evolution.id, status: 'activated' }
+          })
+        }
+        continue
+      }
+      if (
+        evolution.status !== 'proposed' &&
+        evolution.status !== 'accepted' &&
+        evolution.status !== 'executing'
+      ) {
+        continue
+      }
       const planResult = buildExtensionAcquisitionPlan({ evolution })
       if (!planResult.ok) continue
       const plan = planResult.plan
+      if (evolution.status === 'executing' && evolution.attempts >= plan.constraints.maxAttempts) {
+        continue
+      }
       if (growth.maxAttempts !== undefined) {
         plan.constraints.maxAttempts = Math.max(1, Math.min(5, growth.maxAttempts))
       }

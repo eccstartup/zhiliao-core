@@ -703,6 +703,40 @@ export class EvolutionManager {
     return result!
   }
 
+  /**
+   * 权限或凭据不足导致获取停下：退回可继续的 accepted，记录缺什么，
+   * 不计作失败尝试，也不把未完成状态伪装成执行中。
+   */
+  waitForApproval(
+    id: string,
+    input: { reason: string; extensionId?: string; missing?: string[] }
+  ): SelfEvolutionRecord {
+    const now = this.clock()
+    let result: SelfEvolutionRecord | undefined
+    this.store.mutate((draft) => {
+      const record = draft.evolutions.find((e) => e.id === id)
+      if (!record) throw new Error(`没有这个演化目标：${id}`)
+      if (record.status === 'succeeded' || record.status === 'abandoned') {
+        throw new Error(`演化目标 ${id} 已结束`)
+      }
+      record.status = 'accepted'
+      record.pendingApproval = {
+        at: now,
+        reason: input.reason,
+        ...(input.extensionId ? { extensionId: input.extensionId } : {}),
+        ...(input.missing?.length ? { missing: [...input.missing] } : {})
+      }
+      record.updatedAt = now
+      const intent = draft.intents.find((i) => i.id === record.intentId)
+      if (intent && intent.status === 'executing') {
+        intent.status = 'accepted'
+        intent.updatedAt = now
+      }
+      result = { ...record }
+    }, `evolution:wait-approval:${id}`)
+    return result!
+  }
+
   verifyEvolution(id: string, note?: string): SelfEvolutionRecord {
     let result: SelfEvolutionRecord | undefined
     this.store.mutate((draft) => {
@@ -751,6 +785,7 @@ export class EvolutionManager {
         item.status = exhausted ? 'failed' : 'accepted'
       }
       if (input.candidate) item.candidate = { ...item.candidate, ...input.candidate }
+      delete item.pendingApproval
       item.updatedAt = now
       const intent = draft.intents.find((i) => i.id === item.intentId)
       if (intent) {
@@ -769,6 +804,7 @@ export class EvolutionManager {
       if (!item) throw new Error(`没有这个演化目标：${id}`)
       item.status = 'abandoned'
       if (reason) item.failureReasons.push(reason)
+      delete item.pendingApproval
       item.updatedAt = this.clock()
       const intent = draft.intents.find((i) => i.id === item.intentId)
       if (intent) {
