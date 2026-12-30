@@ -814,6 +814,9 @@ test('model author prompt is bounded JSON and parses fenced output', async () =>
   assert.equal(requests[0].tools.length, 0)
   assert.ok(requests[0].messages[0].content.includes('只能输出一个 JSON 对象'))
   assert.ok(requests[0].messages[0].content.includes('createExtension'))
+  assert.ok(requests[0].messages[0].content.includes('请逐字段采用同样结构'))
+  assert.ok(requests[0].messages[0].content.includes('"effectTracking"'))
+  assert.ok(requests[0].messages[0].content.includes('"readiness"'))
 })
 
 test('minimal standalone runtime holds a lease, runs a tick with extension tools and persists status', async (t) => {
