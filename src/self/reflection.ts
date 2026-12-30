@@ -614,6 +614,14 @@ export class EvolutionManager {
     this.maxAttempts = options.maxAttempts ?? 3
   }
 
+  /** 读取一个演化目标的当前状态（只读副本）；不存在或状态不可读时返回 undefined。 */
+  get(id: string): SelfEvolutionRecord | undefined {
+    const read = this.store.read()
+    if (!read.ok) return undefined
+    const found = read.state.evolutions.find((e) => e.id === id)
+    return found ? structuredClone(found) : undefined
+  }
+
   proposeIntent(draft: IntentDraft): SelfIntent {
     const intent = createIntentFromReflection(draft, this.clock())
     this.store.recordIntent(intent)

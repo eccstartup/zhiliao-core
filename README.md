@@ -92,6 +92,58 @@ const bundle = readContextBundle('/tmp/meeting-context') // ok=false 时不要�
 
 Context Bundle 只是包格式；导入后写进资料库、Skills 或任务上下文由宿主负责。内容哈希与快照原文可核对，导入端会得到新的本地 material id。
 
+## 可执行扩展与最小运行时
+
+内核只定义扩展声明与获取计划；可执行扩展的加载、隔离、安装和回收在独立入口 `zhiliao-core/runtime` 中（内核主入口不导入它）。扩展沿用统一手脚契约：清单里的每个工具声明都是完整 `HandContract`，宿主按真实安装 / 可用 / 授权事实覆盖 `readiness`。
+
+```sh
+export ZHILIAO_HOME=~/.zhiliao-core
+zhiliao-core init
+zhiliao-core ext verify ./my-extension      # 只做结构 / 契约一致性与清单里的只读验证用例
+zhiliao-core ext install ./my-extension     # 验证通过后装入受管目录；默认按权限策略启用
+zhiliao-core ext list
+zhiliao-core service                        # 无窗口长驻：租约、调度、扩展、反思与自动获取
+zhiliao-core supervise                       # 在服务进程之外保活 / 识别崩溃重启
+zhiliao-core status
+```
+
+扩展目录包含 `manifest.json` 与入口模块。清单形如：
+
+```json
+{
+  "formatVersion": 1,
+  "id": "ext:greeter",
+  "name": "greeter",
+  "version": "1.0.0",
+  "description": "返回问候语",
+  "runtime": { "kind": "node", "entry": "main.mjs" },
+  "permissions": { "scopes": [], "credentials": [] },
+  "tools": [{
+    "contract": { "contractVersion": 1, "adapterInterfaceVersion": 1, "kind": "tool", "identity": { "id": "ext:greeter:tool:hello", "namespace": "ext:greeter", "name": "hello", "description": "返回问候语", "provider": "local", "packageId": "ext:greeter", "origin": "generated", "version": "1.0.0" }, "provides": ["hello"], "semantics": { "mode": "observe", "readOnly": true, "mutates": [], "externalSideEffect": false, "previewable": false, "reversible": "yes", "safeToRetry": true, "input": "name", "output": "text", "effectTracking": "none" }, "permissions": { "scopes": [], "credentials": [] }, "readiness": { "declared": true, "installed": false, "available": false, "authorized": false, "verified": false }, "health": { "state": "ready" }, "invocation": { "timeoutMs": 5000, "cancelable": true, "concurrency": 1, "progress": false, "partialResults": false }, "audit": { "logArguments": false, "redactFields": [], "trace": true }, "tool": { "name": "hello", "risk": "safe", "source": "custom" } },
+    "inputSchema": { "type": "object", "properties": { "name": { "type": "string" } } }
+  }],
+  "checks": [{ "name": "greets", "tool": "hello", "args": { "name": "world" } }]
+}
+```
+
+入口导出 `createExtension(context)`：
+
+```js
+export async function createExtension(context) {
+  return {
+    tools: {
+      hello: async (args, ctx) => ({ ok: true, content: 'hi ' + (args.name ?? '') })
+    }
+  }
+}
+```
+
+- 扩展在独立 Node 子进程运行，宿主用 Node 权限模型限制文件范围 / 联网 / 子进程，并限制内存、调用超时与进程崩溃隔离；`console` / `stdout` 输出转成日志，不进入协议。
+- 权限边界由 `extension-policy.json`（默认在工作区读写范围内自动启用，`autoGrow` 默认开）和每次显式批准决定；超出预授权的扩展返回 `needs_approval` 并列出缺少范围，不会自行授予。凭据只声明名称，值由宿主在调用时提供。
+- 默认服务向每个最小任务提供内核代码能力包：只在自己的工作区读写 / 打补丁 / 验证，命令按白名单执行、默认不联网（可用 `codeExecution` 收窄或关闭）。
+- 默认服务会在空闲时按内核的反思触发 / 预算形成意图与演化目标；第 4 层（可执行扩展代码）目标会进入“作者 → 工作区写入 → 隔离验证 → 安装启用 → 刷新自我模型”的获取闭环，下次任务即可使用。
+- 安全边界：Node 权限模型不能强制的权限默认拒绝启用；`command` 范围没有逐命令白名单；隔离验证只运行只读用例；详见 [最小独立运行与能力自生长实现记录](../../docs/core-standalone-and-self-growth-implementation.md)。
+
 ## 嵌入
 
 ```js

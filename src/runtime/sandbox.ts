@@ -1,0 +1,214 @@
+/**
+ * 可执行扩展子进程的操作系统级约束。
+ *
+ * 默认最小运行时用 Node 的权限模型（--permission）限制文件读写、联网与
+ * 子进程；同时给每个扩展独立进程、独立数据目录、最小环境变量、内存上限
+ * 和调用超时。这里只构造进程参数，不启动进程。
+ *
+ * 如果当前 Node 版本不能强制某项权限，激活会在默认情况下拒绝，
+ * 而不是把未生效的声明当成沙箱。宿主可以显式允许未强制权限（仅用于
+ * 已知环境 / 测试），但那必须由宿主负责说明风险。
+ */
+
+import fs from 'node:fs'
+import path from 'node:path'
+import type { HandPermissionScope } from '../extensions/types.js'
+
+export interface ExtensionSandboxCapabilities {
+  /** Node 权限模型是否存在。 */
+  permissionModel: boolean
+  filesystem: boolean
+  network: boolean
+  childProcess: boolean
+  /** 应传给 Node 的权限模型开关。 */
+  permissionFlag: '--permission' | '--experimental-permission' | undefined
+}
+
+export function detectExtensionSandboxCapabilities(
+  flags: { has(flag: string): boolean } = process.allowedNodeEnvironmentFlags
+): ExtensionSandboxCapabilities {
+  const permissionFlag = flags.has('--permission')
+    ? '--permission'
+    : flags.has('--experimental-permission')
+      ? '--experimental-permission'
+      : undefined
+  return {
+    permissionModel: Boolean(permissionFlag),
+    permissionFlag,
+    filesystem: Boolean(permissionFlag && flags.has('--allow-fs-read') && flags.has('--allow-fs-write')),
+    network: Boolean(permissionFlag && flags.has('--allow-net')),
+    childProcess: Boolean(permissionFlag && flags.has('--allow-child-process'))
+  }
+}
+
+export interface ExtensionSandboxOptions {
+  /** 扩展版本目录（只读挂载）。 */
+  extensionDir: string
+  /** 扩展数据目录（可写）。 */
+  dataDir: string
+  /** 宿主写入的受信任 runner 文件。 */
+  runnerFile: string
+  /** 映射 filesystem:workspace 的路径。 */
+  workspaceRoot?: string
+  /** 宿主已经授予的范围。 */
+  grantedScopes: HandPermissionScope[]
+  memoryMb?: number
+  capabilities?: ExtensionSandboxCapabilities
+  /** 明确允许“声明了但当前 Node 不能强制”的权限；默认 false。 */
+  allowUnenforcedPermissions?: boolean
+  /** 额外环境变量（不应包含凭据值；凭据经 init 消息按授权传递）。 */
+  env?: Record<string, string>
+}
+
+export interface ExtensionSandboxResult {
+  ok: boolean
+  args: string[]
+  env: Record<string, string>
+  cwd: string
+  reason?: string
+  /** 当前 Node 真正强制的范围。 */
+  enforced: {
+    filesystem: boolean
+    network: boolean
+    childProcess: boolean
+  }
+}
+
+const BASE_ENV_KEYS = [
+  'PATH',
+  'LANG',
+  'LC_ALL',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'SHELL',
+  'SYSTEMROOT',
+  'ComSpec',
+  'PATHEXT'
+]
+
+function normalizeScopePath(scope: string): string | undefined {
+  const match = /^path:(.+)$/.exec(scope)
+  return match ? match[1] : undefined
+}
+
+function addUnique(list: string[], value: string): void {
+  if (!list.includes(value)) list.push(value)
+}
+
+/** Node 权限模型按真实路径解析入口与模块；传入规范路径可避免 /var、/tmp 等符号链接被误拒。 */
+export function canonicalPath(target: string): string {
+  try {
+    return fs.realpathSync(target)
+  } catch {
+    try {
+      return path.join(fs.realpathSync(path.dirname(target)), path.basename(target))
+    } catch {
+      return path.resolve(target)
+    }
+  }
+}
+
+export function buildExtensionSandbox(options: ExtensionSandboxOptions): ExtensionSandboxResult {
+  const capabilities = options.capabilities ?? detectExtensionSandboxCapabilities()
+  const extensionDir = canonicalPath(options.extensionDir)
+  const dataDir = canonicalPath(options.dataDir)
+  const runnerFile = canonicalPath(options.runnerFile)
+  const workspaceRoot = options.workspaceRoot ? canonicalPath(options.workspaceRoot) : undefined
+  const args: string[] = []
+  const read: string[] = []
+  const write: string[] = []
+  addUnique(read, extensionDir)
+  addUnique(read, dataDir)
+  addUnique(read, runnerFile)
+  addUnique(read, path.dirname(runnerFile))
+  addUnique(write, dataDir)
+
+  let needsNetwork = false
+  let needsChildProcess = false
+  let needsFilesystem = false
+  const unenforced: string[] = []
+
+  for (const scope of options.grantedScopes) {
+    if (scope.kind === 'filesystem') {
+      needsFilesystem = true
+      let target: string | undefined
+      if (scope.scope === 'workspace') target = workspaceRoot
+      else if (scope.scope === 'extension-data') target = dataDir
+      else if (scope.scope.startsWith('path:')) target = normalizeScopePath(scope.scope)
+      if (!target || !path.isAbsolute(target)) {
+        unenforced.push(`${scope.kind}:${scope.scope}:${scope.access}（没有可映射的路径）`)
+        continue
+      }
+      const canonicalTarget = canonicalPath(target)
+      // 同时允许调用方给的路径与真实路径（macOS /var、/tmp 等符号链接）。
+      addUnique(read, target)
+      addUnique(read, canonicalTarget)
+      if (scope.access === 'write') {
+        addUnique(write, target)
+        addUnique(write, canonicalTarget)
+      }
+    } else if (scope.kind === 'network') {
+      needsNetwork = true
+    } else if (scope.kind === 'command') {
+      // 默认运行时没有逐命令白名单；授予 command 就是允许子进程能力。
+      needsChildProcess = true
+    } else if (scope.kind === 'credential') {
+      // 凭据值只通过 init / invoke 消息按需传递，不写进环境或命令行。
+    } else if (scope.kind === 'ui') {
+      unenforced.push(`ui:${scope.scope}:${scope.access}（默认最小运行时没有界面执行器）`)
+    }
+    // resource 类范围只用于配额 / 说明，不需要额外系统权限。
+  }
+
+  if (needsFilesystem && !capabilities.filesystem) unenforced.push('filesystem')
+  if (needsNetwork && !capabilities.network) unenforced.push('network')
+  if (needsChildProcess && !capabilities.childProcess) unenforced.push('command')
+
+  if (unenforced.length && !options.allowUnenforcedPermissions) {
+    return {
+      ok: false,
+      args: [],
+      env: {},
+      cwd: options.dataDir,
+      enforced: { filesystem: false, network: false, childProcess: false },
+      reason: `当前运行环境无法强制这些权限：${unenforced.join('、')}。需要宿主显式决定，不能自动授予`
+    }
+  }
+
+  if (capabilities.permissionModel && capabilities.permissionFlag) {
+    args.push(capabilities.permissionFlag)
+    if (capabilities.filesystem) {
+      for (const item of read) args.push(`--allow-fs-read=${item}`)
+      for (const item of write) args.push(`--allow-fs-write=${item}`)
+    }
+    if (capabilities.network && needsNetwork) args.push('--allow-net')
+    if (capabilities.childProcess && needsChildProcess) args.push('--allow-child-process')
+  }
+  args.push(`--max-old-space-size=${Math.max(32, Math.round(options.memoryMb ?? 256))}`)
+
+  const env: Record<string, string> = {}
+  for (const key of BASE_ENV_KEYS) {
+    const value = process.env[key]
+    if (value !== undefined) env[key] = value
+  }
+  // 扩展的 HOME / 临时目录指向它自己的数据目录，避免误用用户目录。
+  env['HOME'] = dataDir
+  env['USERPROFILE'] = dataDir
+  env['TMPDIR'] = dataDir
+  env['ZHILIAO_EXTENSION_DATA_DIR'] = dataDir
+  env['ZHILIAO_EXTENSION_SANDBOX'] = capabilities.permissionModel ? '1' : '0'
+  for (const [key, value] of Object.entries(options.env ?? {})) env[key] = value
+
+  return {
+    ok: true,
+    args,
+    env,
+    cwd: dataDir,
+    enforced: {
+      filesystem: Boolean(capabilities.permissionModel && capabilities.filesystem),
+      network: Boolean(capabilities.permissionModel && capabilities.network && needsNetwork),
+      childProcess: Boolean(capabilities.permissionModel && capabilities.childProcess && needsChildProcess)
+    }
+  }
+}
