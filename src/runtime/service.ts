@@ -142,6 +142,8 @@ export interface StandaloneRuntimeOptions {
   codeExecution?: StandaloneCodeExecutionOptions
   /** 认证本地客户端 API；默认关闭，zhiliao-core service 显式开启。 */
   clientApi?: { enabled?: boolean; port?: number }
+  /** 宿主配置的事件源（文件 / 目录监听）；只唤醒正常 tick，不绕过同一权限 / 预算 / 单执行者约束。 */
+  eventSources?: { watchPaths?: string[]; debounceMs?: number }
   /** 测试友好：只跑这么多个 tick 后返回（仍会释放租约）。 */
   maxTicks?: number
   /** 已由外部持有的中止信号。 */
@@ -149,7 +151,7 @@ export interface StandaloneRuntimeOptions {
 }
 
 export interface StandaloneRuntimeEvent {
-  type: 'start' | 'tick' | 'idle' | 'error' | 'growth' | 'reflection' | 'stop' | 'extension'
+  type: 'start' | 'tick' | 'idle' | 'error' | 'growth' | 'reflection' | 'stop' | 'extension' | 'trigger'
   at: number
   detail?: string
   data?: Record<string, unknown>
@@ -673,6 +675,43 @@ export class StandaloneRuntime {
     }
     const interval = this.options.intervalMs ?? 60_000
     let ticks = 0
+    // 宿主配置的事件源只提前结束等待、唤醒下一次正常 tick；权限、预算、单执行者
+    // 与副作用确认仍由 tick 内部同一路径执行。
+    let wake = new AbortController()
+    const watchers: fs.FSWatcher[] = []
+    let wakeTimer: NodeJS.Timeout | undefined
+    const debounceMs = Math.max(50, this.options.eventSources?.debounceMs ?? 400)
+    for (const watchPath of this.options.eventSources?.watchPaths ?? []) {
+      try {
+        const target = path.resolve(watchPath)
+        const isDir = fs.statSync(target).isDirectory()
+        const watcher = fs.watch(target, { recursive: isDir }, (_event, filename) => {
+          if (this.controller.signal.aborted) return
+          if (wakeTimer) clearTimeout(wakeTimer)
+          wakeTimer = setTimeout(() => {
+            wakeTimer = undefined
+            if (this.controller.signal.aborted) return
+            this.emit({
+              type: 'trigger',
+              at: Date.now(),
+              detail: `事件源 ${target}${filename ? ` / ${String(filename)}` : ''} 发生变化`
+            })
+            wake.abort()
+          }, debounceMs)
+          wakeTimer.unref?.()
+        })
+        watcher.on('error', (err) => {
+          this.emit({ type: 'error', at: Date.now(), detail: `事件源监听失败 ${target}：${err.message}` })
+        })
+        watchers.push(watcher)
+      } catch (err) {
+        this.emit({
+          type: 'error',
+          at: Date.now(),
+          detail: `无法监听事件源 ${watchPath}：${err instanceof Error ? err.message : String(err)}`
+        })
+      }
+    }
     try {
       while (!this.controller.signal.aborted) {
         await this.tick()
@@ -681,10 +720,20 @@ export class StandaloneRuntime {
         this.status.idle = true
         this.writeStatus()
         this.emit({ type: 'idle', at: Date.now(), detail: `下一次任务在 ${interval}ms 后` })
-        await wait(interval, this.controller.signal)
+        const waitSignal = AbortSignal.any([this.controller.signal, wake.signal])
+        await wait(interval, waitSignal)
+        if (wake.signal.aborted) wake = new AbortController()
       }
     } finally {
       if (externalAbort && externalListener) externalAbort.removeEventListener('abort', externalListener)
+      if (wakeTimer) clearTimeout(wakeTimer)
+      for (const watcher of watchers) {
+        try {
+          watcher.close()
+        } catch {
+          /* ignore */
+        }
+      }
       await clientApi?.close().catch(() => undefined)
       await this.close(this.stopReason)
     }

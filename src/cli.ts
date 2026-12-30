@@ -117,6 +117,15 @@ async function main() {
         enabled: process.env.ZHILIAO_CLIENT_API !== '0',
         ...(Number.isFinite(clientApiPort) && clientApiPort > 0 ? { port: clientApiPort } : {})
       },
+      ...(process.env.ZHILIAO_WATCH_PATHS?.trim()
+        ? {
+            eventSources: {
+              watchPaths: process.env.ZHILIAO_WATCH_PATHS.split(',')
+                .map((item) => item.trim())
+                .filter(Boolean)
+            }
+          }
+        : {}),
       extensionPolicy: runtimePolicy(policy),
       ...(autoGrow
         ? {

@@ -1616,3 +1616,33 @@ test('side-effecting checks are deferred from pre-install verification and run a
   const note = path.join(stateRoot, 'data', 'ext__integration', 'note.txt')
   assert.equal(fs.readFileSync(note, 'utf8'), 'ok')
 })
+
+test('host-configured file event source wakes the service instead of waiting for the interval', async (t) => {
+  const root = tmp(t)
+  const watched = path.join(root, 'watched.txt')
+  fs.writeFileSync(watched, 'one')
+  const service = new StandaloneRuntime({
+    home: root,
+    model: async () => ({ text: 'done', toolCalls: [] }),
+    goal: '事件触发任务',
+    maxRounds: 1,
+    intervalMs: 60_000,
+    maxTicks: 2,
+    eventSources: { watchPaths: [watched], debounceMs: 50 }
+  })
+  const running = service.start()
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  fs.writeFileSync(watched, 'two')
+  await Promise.race([
+    running,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('事件源没有唤醒服务')), 5000))
+  ])
+  const status = StandaloneRuntime.readStatus(root)
+  assert.equal(status.ticks, 2)
+  const events = fs
+    .readFileSync(path.join(root, 'runtime', 'events.jsonl'), 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.ok(events.some((event) => event.type === 'trigger' && String(event.detail).includes('watched.txt')))
+})
