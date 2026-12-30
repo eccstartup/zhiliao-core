@@ -1,5 +1,11 @@
 import type { ToolResult, ToolSpec } from './types.js'
 
+export interface ToolProgressUpdate {
+  percent?: number
+  message?: string
+  data?: Record<string, unknown>
+}
+
 export interface ToolContext {
   taskId: string
   goal: string
@@ -12,6 +18,10 @@ export interface ToolContext {
   workspaceRoot?: string
   /** 由 Runtime 注入的能力钩子 */
   hooks: Record<string, unknown>
+  /** 当前工具调用的 id；由 ToolRegistry.execute 绑定。 */
+  callId?: string
+  /** 宿主转发工具的有界增量进度。 */
+  onProgress?: (callId: string, update: ToolProgressUpdate) => void
 }
 
 export type ToolOutput = Omit<ToolResult, 'callId'> | ToolResult
@@ -139,7 +149,7 @@ export class ToolRegistry {
     let timer: NodeJS.Timeout | undefined
     try {
       const raced = await Promise.race([
-        reg.handler(args, ctx),
+        reg.handler(args, { ...ctx, callId }),
         new Promise<ToolOutput>((resolve) => {
           timer = setTimeout(
             () => resolve({ ok: false, content: '', error: `工具超时（${timeout}ms）` }),
@@ -175,6 +185,7 @@ export class ToolRegistry {
         output: out.output,
         image: out.image,
         verified: out.verified,
+        ...(out.partial !== undefined ? { partial: out.partial } : {}),
         meta: artifactId ? { ...(out.meta ?? {}), artifactId } : out.meta,
         error: out.error
       }

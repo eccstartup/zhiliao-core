@@ -1470,3 +1470,93 @@ test('command allowlist and network domain policy are enforced inside extension 
   const directDenied = await registerAndCall(proxied, 'get', { url: `http://localhost:${port}/` })
   assert.match(directDenied.result.content, /^NETDENIED:/)
 })
+
+test('extension protocol cancels cooperatively, forwards bounded progress and partial results', async (t) => {
+  const root = tmp(t)
+  const id = 'ext:progress'
+  const workContract = contract(id, 'work', {
+    invocation: { timeoutMs: 5000, cancelable: true, concurrency: 1, progress: true, partialResults: true }
+  })
+  const quickContract = contract(id, 'quick', {
+    invocation: { timeoutMs: 5000, cancelable: true, concurrency: 1, progress: true, partialResults: true }
+  })
+  const m = manifest(id, '1.0.0', [workContract, quickContract])
+  const entry = [
+    'import fs from "node:fs"',
+    'import path from "node:path"',
+    'export async function createExtension(context) {',
+    '  return {',
+    '    tools: {',
+    '      quick: async (args, ctx) => {',
+    '        ctx.progress({ percent: 40, message: "half", data: { step: 1 }, extra: "dropped" })',
+    '        ctx.progress({ percent: 999, message: "x".repeat(2000) })',
+    '        return { ok: true, content: "done", partial: { step: 1 } }',
+    '      },',
+    '      work: async (args, ctx) => {',
+    '        ctx.progress({ percent: 5, message: "started" })',
+    '        await new Promise((resolve) => {',
+    '          if (ctx.signal.aborted) resolve()',
+    '          else ctx.signal.addEventListener("abort", resolve, { once: true })',
+    '        })',
+    '        fs.writeFileSync(path.join(context.dataDir, "cancel-received.txt"), String(ctx.signal.reason?.message ?? "cancelled"))',
+    '        return { ok: false, error: "cancelled" }',
+    '      }',
+    '    }',
+    '  }',
+    '}',
+    ''
+  ].join('\n')
+  const source = writeExtension(path.join(root, 'source'), m, entry)
+  const stateRoot = path.join(root, 'state')
+  const runtime = new ExtensionRuntime({ root: stateRoot, workspaceRoot: path.join(root, 'workspace') })
+  t.after(() => runtime.close())
+  await runtime.initialize()
+  const installed = await runtime.installFromDirectory(source)
+  assert.equal(installed.ok, true, JSON.stringify(installed))
+  assert.equal(installed.activated, true)
+
+  const registry = new ToolRegistry()
+  runtime.attach(registry)
+  const progress = []
+  const quick = await registry.execute(
+    'quick',
+    {},
+    {
+      taskId: 'task-1',
+      goal: 'test',
+      signal: new AbortController().signal,
+      source: 'test',
+      hooks: {},
+      onProgress: (callId, update) => progress.push({ callId, update })
+    },
+    'call-quick'
+  )
+  assert.equal(quick.ok, true)
+  assert.deepEqual(quick.partial, { step: 1 })
+  assert.equal(progress.length, 2)
+  assert.equal(progress[0].callId, 'call-quick')
+  assert.equal(progress[0].update.percent, 40)
+  assert.equal(progress[0].update.message, 'half')
+  assert.deepEqual(progress[0].update.data, { step: 1 })
+  assert.equal(progress[1].update.percent, 100)
+  assert.ok(progress[1].update.message.length <= 500)
+
+  const controller = new AbortController()
+  const startedAt = Date.now()
+  const pending = registry.execute(
+    'work',
+    {},
+    { taskId: 'task-2', goal: 'test', signal: controller.signal, source: 'test', hooks: {} },
+    'call-work'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  controller.abort()
+  const cancelled = await pending
+  assert.equal(cancelled.ok, false)
+  assert.match(cancelled.error ?? '', /调用已取消/)
+  assert.ok(Date.now() - startedAt < 3000, '取消应协作完成并受有界宽限约束')
+  const dataDir = path.join(stateRoot, 'data', 'ext__progress')
+  const marker = path.join(dataDir, 'cancel-received.txt')
+  assert.equal(fs.existsSync(marker), true, '扩展应收到协作取消信号并有机会清理')
+  assert.match(fs.readFileSync(marker, 'utf8'), /aborted|abort|cancel/i)
+})

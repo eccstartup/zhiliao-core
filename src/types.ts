@@ -24,6 +24,8 @@ export interface ToolResult {
   image?: string
   verified?: boolean
   meta?: Record<string, unknown>
+  /** 扩展声明的部分结果（有界转发；不影响 ok / content 的最终语义）。 */
+  partial?: unknown
   error?: string
 }
 

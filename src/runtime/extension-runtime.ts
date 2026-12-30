@@ -34,7 +34,7 @@ import {
 import type { CapabilityDescriptor } from '../capability/types.js'
 import { handContractToDescriptor, runHandConsistencyChecks } from '../self/index.js'
 import { projectToolSpec } from '../self/contract.js'
-import type { ToolContext, ToolRegistry } from '../registry.js'
+import type { ToolContext, ToolProgressUpdate, ToolRegistry } from '../registry.js'
 import type { ToolResult } from '../types.js'
 import { EXTENSION_RUNNER_FILENAME, EXTENSION_RUNNER_SOURCE } from './extension-runner-source.js'
 import { EXTENSION_GUARD_FILENAME, EXTENSION_GUARD_SOURCE } from './extension-guard-source.js'
@@ -235,6 +235,7 @@ interface PendingRequest {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer?: NodeJS.Timeout
+  onProgress?: (raw: unknown) => void
 }
 
 interface ChildHandle {
@@ -451,6 +452,38 @@ function removeQuietly(target: string): void {
   }
 }
 
+function boundedPartial(value: unknown): unknown {
+  if (typeof value === 'string') return value.slice(0, 2000)
+  if (typeof value === 'boolean' || typeof value === 'number') return value
+  try {
+    const text = JSON.stringify(value)
+    if (!text || text.length > 4000) return undefined
+    return JSON.parse(text) as unknown
+  } catch {
+    return undefined
+  }
+}
+
+function normalizeProgressUpdate(raw: unknown): ToolProgressUpdate | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const item = raw as Record<string, unknown>
+  const out: ToolProgressUpdate = {}
+  if (typeof item['percent'] === 'number' && Number.isFinite(item['percent'])) {
+    out.percent = Math.max(0, Math.min(100, item['percent']))
+  }
+  if (typeof item['message'] === 'string') out.message = item['message'].slice(0, 500)
+  if (item['data'] && typeof item['data'] === 'object' && !Array.isArray(item['data'])) {
+    try {
+      if (JSON.stringify(item['data']).length <= 4000) {
+        out.data = item['data'] as Record<string, unknown>
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return out.percent !== undefined || out.message !== undefined || out.data !== undefined ? out : undefined
+}
+
 function normalizeResultMessage(result: unknown): {
   ok: boolean
   content: string
@@ -460,6 +493,7 @@ function normalizeResultMessage(result: unknown): {
   verified?: boolean
   meta?: Record<string, unknown>
   effect?: unknown
+  partial?: unknown
 } {
   if (!result || typeof result !== 'object') {
     return { ok: false, content: '', error: '扩展返回了无效结果' }
@@ -474,7 +508,13 @@ function normalizeResultMessage(result: unknown): {
     ...(typeof r.image === 'string' ? { image: r.image } : {}),
     ...(typeof r.verified === 'boolean' ? { verified: r.verified } : {}),
     ...(r.meta && typeof r.meta === 'object' ? { meta: r.meta as Record<string, unknown> } : {}),
-    ...(r.effect && typeof r.effect === 'object' ? { effect: r.effect } : {})
+    ...(r.effect && typeof r.effect === 'object' ? { effect: r.effect } : {}),
+    ...(r.partial !== undefined
+      ? (() => {
+          const partial = boundedPartial(r.partial)
+          return partial !== undefined ? { partial } : {}
+        })()
+      : {})
   }
 }
 
@@ -1435,7 +1475,7 @@ export class ExtensionRuntime {
           this.policy
         ).values,
         timeoutMs: timeout
-      }, ctx.signal, timeout)
+      }, ctx.signal, timeout, (update) => ctx.onProgress?.(ctx.callId ?? '', update))
       const result = normalizeResultMessage(raw)
       return {
         ok: result.ok,
@@ -1443,6 +1483,7 @@ export class ExtensionRuntime {
         ...(result.output !== undefined ? { output: result.output } : {}),
         ...(result.image !== undefined ? { image: result.image } : {}),
         ...(result.verified !== undefined ? { verified: result.verified } : {}),
+        ...(result.partial !== undefined ? { partial: result.partial } : {}),
         ...(result.error ? { error: result.error } : {}),
         meta: {
           ...(result.meta ?? {}),
@@ -1616,6 +1657,10 @@ export class ExtensionRuntime {
     if (id === undefined) return
     const pending = handle.pending.get(id)
     if (!pending) return
+    if (type === 'progress') {
+      pending.onProgress?.(message['progress'])
+      return
+    }
     if (type === 'ready') {
       handle.pending.delete(id)
       if (pending.timer) clearTimeout(pending.timer)
@@ -1641,32 +1686,54 @@ export class ExtensionRuntime {
     type: 'invoke' | 'ping',
     params: Record<string, unknown>,
     signal?: AbortSignal,
-    timeoutMs?: number
+    timeoutMs?: number,
+    onProgress?: (update: ToolProgressUpdate) => void
   ): Promise<unknown> {
     return new Promise((resolve, reject) => {
       if (handle.closing) return reject(new Error('扩展进程已停止'))
       if (signal?.aborted) return reject(new Error('调用已取消'))
       const id = this.nextRequestId++
       const timeout = Math.max(1, Math.min(timeoutMs ?? this.defaultLimits.callTimeoutMs ?? 60_000, 600_000))
-      const onAbort = () => {
+      let progressCount = 0
+      // 先发协作取消消息，给扩展一个很短的清理窗口；超时后仍强制回收子进程。
+      const cancelThenReap = (reason: 'aborted' | 'timeout'): void => {
         const pending = handle.pending.get(id)
         if (!pending) return
         handle.pending.delete(id)
         if (pending.timer) clearTimeout(pending.timer)
-        this.killChild(handle.process)
-        handle.lastExit = handle.lastExit ?? 'aborted'
-        if (handle.tracked) void this.onChildExit(handle, null, null, '调用被取消')
-        reject(new Error('调用已取消'))
+        signal?.removeEventListener('abort', onAbort)
+        try {
+          handle.process.stdin.write(
+            JSON.stringify({ id, type: 'cancel', params: { reason } }) + '\n'
+          )
+        } catch {
+          /* 管道已关闭，直接回收 */
+        }
+        const graceMs = reason === 'aborted' ? 500 : Math.max(20, Math.min(150, Math.floor(timeout * 0.1)))
+        const reapTimer = setTimeout(() => {
+          this.killChild(handle.process)
+          handle.lastExit = handle.lastExit ?? reason
+          if (handle.tracked) {
+            void this.onChildExit(
+              handle,
+              null,
+              null,
+              reason === 'aborted' ? '调用被取消' : `调用超时（${timeout}ms）`
+            )
+          }
+          reject(
+            new Error(
+              reason === 'aborted' ? '调用已取消' : `扩展调用超时（${timeout}ms）`
+            )
+          )
+        }, graceMs)
+        reapTimer.unref?.()
+      }
+      const onAbort = () => {
+        cancelThenReap('aborted')
       }
       const timer = setTimeout(() => {
-        const pending = handle.pending.get(id)
-        if (!pending) return
-        handle.pending.delete(id)
-        signal?.removeEventListener('abort', onAbort)
-        this.killChild(handle.process)
-        handle.lastExit = handle.lastExit ?? 'timeout'
-        if (handle.tracked) void this.onChildExit(handle, null, null, `调用超时（${timeout}ms）`)
-        reject(new Error(`扩展调用超时（${timeout}ms）`))
+        cancelThenReap('timeout')
       }, timeout)
       handle.pending.set(id, {
         resolve: (value) => {
@@ -1677,7 +1744,18 @@ export class ExtensionRuntime {
           signal?.removeEventListener('abort', onAbort)
           reject(err)
         },
-        timer
+        timer,
+        onProgress: (raw) => {
+          if (progressCount >= 200) return
+          const update = normalizeProgressUpdate(raw)
+          if (!update) return
+          progressCount += 1
+          try {
+            onProgress?.(update)
+          } catch {
+            /* 进度观察者失败不影响调用 */
+          }
+        }
       })
       signal?.addEventListener('abort', onAbort, { once: true })
       try {
