@@ -78,7 +78,7 @@ export function initialPack(): Pack {
   }
 }
 
-function validate(pack: Pack) {
+export function validatePack(pack: Pack) {
   const names = new Set<string>()
   for (const tool of pack.tools) {
     if (typeof tool.name !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(tool.name)
@@ -139,7 +139,7 @@ function change(pack: Pack, args: Record<string, unknown>) {
       next.skills.push(raw)
     }
   }
-  validate(next)
+  validatePack(next)
   if (sensitiveHit(JSON.stringify(args))) throw new Error('能力定义中包含敏感信息')
   return next
 }
@@ -168,7 +168,7 @@ export function loadPack(
 ): LoadedPack {
   const file = path.join(root, 'pack.json')
   let pack: Pack = JSON.parse(fs.readFileSync(file, 'utf8'))
-  validate(pack)
+  validatePack(pack)
 
   const owned = new Map<string, ToolSpec>()
   function install(only?: string) {
