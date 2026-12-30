@@ -1560,3 +1560,59 @@ test('extension protocol cancels cooperatively, forwards bounded progress and pa
   assert.equal(fs.existsSync(marker), true, '扩展应收到协作取消信号并有机会清理')
   assert.match(fs.readFileSync(marker, 'utf8'), /aborted|abort|cancel/i)
 })
+
+test('side-effecting checks are deferred from pre-install verification and run after approval', async (t) => {
+  const root = tmp(t)
+  const id = 'ext:integration'
+  const writeContract = contract(id, 'write_note', {
+    semantics: {
+      mode: 'act',
+      readOnly: false,
+      mutates: ['files'],
+      externalSideEffect: false,
+      previewable: false,
+      reversible: 'yes',
+      safeToRetry: false,
+      input: 'args',
+      output: 'text',
+      effectTracking: 'host-defined'
+    }
+  })
+  const m = manifest(id, '1.0.0', [writeContract], {
+    checks: [{ name: 'writes-real-note', tool: 'write_note', args: { note: 'ok' }, expectOk: true }]
+  })
+  const entry = [
+    'import fs from "node:fs"',
+    'import path from "node:path"',
+    'export async function createExtension(context) {',
+    '  return {',
+    '    tools: {',
+    '      write_note: async (args) => {',
+    '        fs.writeFileSync(path.join(context.dataDir, "note.txt"), String(args.note ?? ""))',
+    '        return { ok: true, content: "written" }',
+    '      }',
+    '    }',
+    '  }',
+    '}',
+    ''
+  ].join('\n')
+  const source = writeExtension(path.join(root, 'source'), m, entry)
+  const stateRoot = path.join(root, 'state')
+  const runtime = new ExtensionRuntime({ root: stateRoot, workspaceRoot: path.join(root, 'workspace') })
+  t.after(() => runtime.close())
+  await runtime.initialize()
+  const installed = await runtime.installFromDirectory(source)
+  assert.equal(installed.ok, true, JSON.stringify(installed))
+  assert.equal(installed.activated, true)
+  // 安装前没有运行会写真实数据的用例，并明确记录延迟原因。
+  assert.equal(installed.verification?.checks.length ?? 0, 0)
+  assert.equal(installed.verification?.deferred?.[0]?.name, 'writes-real-note')
+  assert.match(installed.verification?.warnings.join('\n') ?? '', /安装前跳过/)
+  // 批准 / 启用后，在真实环境运行延迟用例并保留记录。
+  const integration = await runtime.verifyActiveExtension(id)
+  assert.equal(integration.ran, true)
+  assert.equal(integration.ok, true, JSON.stringify(integration))
+  assert.equal(integration.checks[0]?.name, 'writes-real-note')
+  const note = path.join(stateRoot, 'data', 'ext__integration', 'note.txt')
+  assert.equal(fs.readFileSync(note, 'utf8'), 'ok')
+})
