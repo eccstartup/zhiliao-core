@@ -57,6 +57,11 @@ export interface ExtensionPermissionPolicy {
   autoActivate?: boolean
   /** 已授权的凭据名 → 值。宿主按最小范围提供；不会写进环境或命令行。 */
   credentialValues?: Record<string, string>
+  /**
+   * 按扩展 id 分组的凭据值：优先于同名的全局 credentialValues。
+   * 不同扩展可以复用同名凭据而不互相串值；宿主仍只在调用时通过受限子进程消息传递。
+   */
+  credentialValuesByExtension?: Record<string, Record<string, string>>
   /** 传给扩展进程的额外环境变量。 */
   env?: Record<string, string>
   /**
@@ -679,7 +684,9 @@ export class ExtensionRuntime {
       const granted =
         record.grantedScopes.some((g) => g.kind === 'credential' && g.scope === name) ||
         (policy.scopes ?? []).some((g) => g.kind === 'credential' && g.scope === name)
-      const value = policy.credentialValues?.[name]
+      const value =
+        policy.credentialValuesByExtension?.[manifest.id]?.[name] ??
+        policy.credentialValues?.[name]
       if (granted && value !== undefined) values[name] = value
       else if (granted && value === undefined) missing.push(name)
     }
