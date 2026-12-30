@@ -31,6 +31,7 @@ export type ReflectionTriggerKind =
   | 'important-action'
   | 'before-update'
   | 'after-update'
+  | 'manual'
   | 'idle'
 
 export interface ReflectionEvidence {
