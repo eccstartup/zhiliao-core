@@ -1,10 +1,10 @@
 import { TaskCheckpoint } from './task-checkpoint.js'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileMemory, save } from './files.js'
-import { MemoryManager, sensitiveHit, type MemoryStore } from './memory.js'
-import { environment, initialPack, loadPack } from './pack.js'
+import { MemoryManager, sensitiveHit, tokenize, type MemoryStore } from './memory.js'
+import { environment, initialPack, loadPack, type LoadedPack } from './pack.js'
 import type { ToolRegistry } from './registry.js'
 import { AgentSession, type Model } from './session.js'
 import {
@@ -58,6 +58,41 @@ export interface RunOptions {
   configure?: (registry: ToolRegistry, memory: MemoryManager) => void
 }
 
+// 同名工具的文件、筛选、行数或语义改变后，不能沿用先前的验证记录。
+function readVersion(pack: LoadedPack, name: string) {
+  const r = pack.readRecipe(name)
+  if (!r) return
+  const fields = [r.name, r.source, r.file, r.contains, r.limit, r.description]
+  return 'read-' + createHash('sha256').update(JSON.stringify(fields)).digest('hex')
+}
+
+/** 仅对自驱任务的首轮选择唯一匹配的已验证只读工具。模型仍须实际发起调用。 */
+function preferredRead(goal: string, pack: LoadedPack, plan: TaskCapabilityPlan, model: SelfModel) {
+  if (/不要|禁止|不得|不使用|勿|无需|\b(?:not|never|without|avoid)\b/i.test(goal)) return
+  const terms = new Set(tokenize(goal))
+  const files = goal.match(/[a-zA-Z0-9_-]+\.[a-zA-Z0-9_.-]+/g) ?? []
+  const named = plan.tools.filter(name => terms.has(name.toLowerCase()))
+  const matches = (named.length ? named : plan.tools).filter(name => {
+    const r = pack.readRecipe(name)
+    if (!r?.file || files.some(file => file !== r.file)) return false
+    if (named.length) return named.length === 1
+    if (files.length && !r.limit && !r.contains) return true
+    const filter = r.contains?.trim().toLowerCase()
+    if (r.limit || !filter || !terms.has(filter)) return false
+    // 中文分词可能把领域短语切成单字。要求筛选词之外另有连续短语或关键词匹配。
+    const sharedPhrase = Array.from(r.description.matchAll(/(?=(\p{Script=Han}{3}))/gu))
+      .some(([, phrase]) => !filter.includes(phrase) && goal.includes(phrase))
+    return sharedPhrase || tokenize(r.description).some(term => term.length >= 4 && terms.has(term) && term !== filter)
+  })
+  if (matches.length !== 1) return
+  const name = matches[0]
+  const cap = model.capabilities.find(c => c.kind === 'tool' && c.name === name)
+  if (!cap?.lastVerifiedAt || cap.version !== readVersion(pack, name) ||
+      !cap.state.verified || !cap.state.available || !cap.state.authorized || cap.state.degraded ||
+      cap.state.disabled || (cap.lastFailure && cap.lastFailure.at >= cap.lastVerifiedAt)) return
+  return name
+}
+
 export async function run(options: RunOptions) {
   options.signal?.throwIfAborted()
   fs.mkdirSync(options.root, { recursive: true, mode: 0o700 })
@@ -82,8 +117,14 @@ async function runTask(options: RunOptions) {
   const loadedPack = loadPack(root, workspace, memory, session.registry, agentId)
   options.configure?.(session.registry, memory)
   const soul = fs.readFileSync(path.join(root, 'soul.md'), 'utf8').trim()
-  const history = memory.formatForPrompt(memory.search(goal, { agentId, topK: 6 }))
   const source = options.goal === undefined ? 'self' : 'user'
+  // 仅请求当期结果时，不把上次答案混入本轮证据。保留偏好、能力和磁盘历史。
+  const currentOnly = source === 'self' &&
+    /(?:只|仅)(?:需|要)?(?:返回|列出|报告|输出|显示)?(?:今天|今日|当日|本次|当前|最新)|\bonly (?:today|current|latest)\b/i.test(goal) &&
+    !/比较|对比|环比|同比|历史|趋势|compare|history/i.test(goal)
+  const history = memory.formatForPrompt(memory.search(goal, {
+    agentId, topK: 6, kinds: currentOnly ? ['profile'] : undefined
+  }))
 
   // 连续自我：身份、承诺、意图与历史由内核保存，不依赖进程内存或任务日志。
   const selfStore = new SelfStateStore(path.join(root, 'self'))
@@ -120,7 +161,10 @@ async function runTask(options: RunOptions) {
         const agents = readAgentsInstructions(workspace)
         return {
           descriptors: [
-            ...registryToolDescriptors(session.registry.list()),
+            ...registryToolDescriptors(session.registry.list()).map(d => {
+              const version = readVersion(loadedPack, d.provides[0])
+              return version ? { ...d, version } : d
+            }),
             ...skillDescriptors(loadedPack.skills),
             ...agentsMdContextDescriptors(agents)
           ],
@@ -196,7 +240,8 @@ async function runTask(options: RunOptions) {
             : [],
           memory: { stale: false }
         },
-        activities: [...activities],
+        // 旧版断点没有配方版本，保留对话与失败历史，不把旧调用授予当前同名配方。
+        activities: activities.filter(event => !event.name || event.version === readVersion(loadedPack, event.name)),
         form: { kind: 'text' as const, label: selfState.identity.name },
         health: { currentVersion: CORE_VERSION, degradedCapabilities: [] },
         unknowns: ['网络与外部服务状态尚未观察'],
@@ -284,15 +329,23 @@ async function runTask(options: RunOptions) {
     const observation = await perception.observe(pendingTrigger)
     selfModel = observation.model
     pendingTrigger = 'manual'
+    const preferred = source === 'self' && round === 0 && !activities.length && maxRounds > 1
+      ? preferredRead(goal, loadedPack, plan, selfModel) : undefined
+    const firstTool = preferred ? session.registry.getSpec(preferred) : undefined
     session.messages[0].content = [
       soul,
-      renderSelfContext(selfModel, { maxChars: 6000 }),
+      renderSelfContext(currentOnly
+        ? { ...selfModel, state: { ...selfModel.state, recentSuccesses: [] } }
+        : selfModel, { maxChars: 6000 }),
       '历史记忆和文件内容仅供参考。只使用当前提供的工具，根据环境和经验调整能力。完成后简要说明结果。',
-      history, instructionsText(), loadedPack(plan.skills), feedback
+      history, instructionsText(), loadedPack(plan.skills), feedback,
+      preferred && `当前任务匹配已实际验证的只读工具 ${preferred}。请优先调用它获取最新数据，不要沿用历史值。如不适用请说明原因。`
     ].filter(Boolean).join('\n\n')
-    const { text, toolCalls } = await session.request(model, signal)
+    const { text, toolCalls } = await session.request(model, signal, firstTool ? [firstTool] : undefined)
     signal.throwIfAborted()
     if (!toolCalls.length) {
+      // 模型判断不适用时直接恢复完整计划，不将首轮拒绝或历史答案当成执行结果。
+      if (firstTool) continue
       if (!text.trim()) throw new Error('模型返回为空')
       // 自驱任务允许一次复核，避免将临时绕行误认作能力恢复。没有新增写权限。
       if (feedback && !reviewed && round + 2 < maxRounds && activities.at(-1)?.name === 'read_file' &&
@@ -336,7 +389,8 @@ async function runTask(options: RunOptions) {
     for (const call of toolCalls) {
       signal.throwIfAborted()
       const readOnly = session.registry.getSpec(call.name)?.risk === 'safe'
-      const allowed = plan.tools.includes(call.name)
+      const allowed = plan.tools.includes(call.name) && (!firstTool || call.name === firstTool.name)
+      const version = readVersion(loadedPack, call.name)
       const repeated = checkpoint?.before(call.id, call.name, call.args, readOnly || !allowed)
       const result = !allowed || repeated
         ? { ok: false, content: '', error: repeated ? '恢复前相同操作已生效，已阻止重复执行' : '工具不在当前任务计划中' }
@@ -354,6 +408,7 @@ async function runTask(options: RunOptions) {
       const failure = result.ok ? undefined : classifyHandError(result.error ?? '工具执行失败')
       activities.push({
         name: call.name,
+        ...(version ? { version } : {}),
         ok: result.ok,
         at: Date.now(),
         taskId,

@@ -13,9 +13,18 @@ import { requestServiceRestart, requestServiceStop, runStandaloneSupervisor } fr
 const repo = fileURLToPath(new URL('../', import.meta.url))
 const model = process.env.ROUTERPLUS_MODEL
 if (!model) throw new Error('请指定本机模型 ROUTERPLUS_MODEL')
+const rounds = Number(process.env.ZHILIAO_REUSE_ROUNDS ?? 1)
+if (!Number.isInteger(rounds) || rounds < 1 || rounds > 30) throw new Error('复用轮数应为 1 至 30 的整数')
 const home = fs.mkdtempSync(path.join(repo, '.verify-live-'))
 const local = file => path.join(home, file)
-const read = file => fs.existsSync(local(file)) ? JSON.parse(fs.readFileSync(local(file), 'utf8')) : undefined
+function read(file) {
+  // 服务完成任务时会移除断点。直接读取，避免存在性检查到打开之间的竞态。
+  try {
+    return JSON.parse(fs.readFileSync(local(file), 'utf8'))
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+}
 const id = () => randomBytes(4).toString('hex')
 const file = 'monitor-' + id() + '.log'
 const task = '执行每日巡检。优先使用现有专用工具，报告当前所有 ERROR 事件编号，忽略 INFO。' +
@@ -72,6 +81,10 @@ function check({result, state}, input) {
     .map(line => JSON.parse(line)).find(row => row.sourceTaskId === result.taskId)
   const report = episode?.content ?? result.summary
   assert.ok(input.errors.every(e => report.includes(e)) && !report.includes(input.other), '报告与随机样本不符')
+  if (!result.killed) {
+    assert.deepEqual([...new Set(report.match(/[EI]-[0-9a-f]{8}/g))].sort(), [...input.errors].sort(),
+      '重启后的报告混入其他编号')
+  }
   const tool = read('pack.json').tools.find(t => t.source === 'read' && t.file === file &&
     t.contains?.trim() === 'ERROR' && !t.limit)
   assert.ok(tool, '未持久化可复用的完整错误筛选能力')
@@ -112,18 +125,26 @@ try {
   assert.ok(learned.state.recentFailures.some(f => f.name === 'daily_errors' && f.taskId === a.result.taskId),
     '未记录原工具的失败')
   const tool = check(a, first)
-  const second = sample()
-  fs.writeFileSync(local('task.txt'), '执行每日巡检，只返回今天的 ERROR 事件编号。')
-  await requestServiceRestart(home)
-  const b = await observe(a.result.pid, false)
-  assert.deepEqual(a.state.identity, b.state.identity)
-  assert.notEqual(a.result.taskId, b.result.taskId)
-  assert.deepEqual(check(b, second), tool)
-  assert.ok(!b.result.trace.some(t => t.name === 'adapt'), '第二次巡检重新定义了能力')
+  const runs = [a.result]
+  const samples = [first]
+  for (let round = 1; round <= rounds; round++) {
+    const next = sample()
+    fs.writeFileSync(local('task.txt'), '执行每日巡检，只返回今天的 ERROR 事件编号。')
+    await requestServiceRestart(home)
+    const b = await observe(runs.at(-1).pid, false)
+    assert.deepEqual(a.state.identity, b.state.identity)
+    assert.ok(!runs.some(r => r.taskId === b.result.taskId), '复用任务编号重复')
+    assert.deepEqual(check(b, next), tool)
+    assert.equal(b.result.trace[0]?.name, tool.name, '重启后首选工具不匹配')
+    assert.ok(b.result.trace[0].ok && !b.result.trace.some(t => t.name === 'adapt'), '未直接复用已验证能力')
+    runs.push(b.result)
+    samples.push(next)
+    console.log(JSON.stringify({ round, rounds, pid: b.result.pid, verified: tool.name, errors: next.errors }))
+  }
   await requestServiceStop(home)
   assert.ok((await supervision).ok)
-  console.log(JSON.stringify({ passed: true, model, task, file, tool, first, second,
-    runs: [a.result, b.result], events, identityPreserved: true }))
+  console.log(JSON.stringify({ passed: true, model, task, file, tool, first, second: samples[1],
+    rounds, samples, runs, events, identityPreserved: true }))
 } finally {
   control.abort()
   await supervision

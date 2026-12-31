@@ -220,3 +220,107 @@ test('a fixed read recipe can derive its label but requires a genuine tool call 
   }})
   assert.equal(round, 3)
 })
+
+async function verifiedReader(t) {
+  const { install } = await import('../dist/index.js')
+  const root = home(t)
+  const workspace = install(root)
+  const file = path.join(root, 'pack.json')
+  const pack = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const recipe = { name:'cost_delta', source:'read', file:'ledger.txt', contains:'DELTA', description:'成本核对，提取 DELTA 项' }
+  pack.tools.push(recipe)
+  const save = () => fs.writeFileSync(file, JSON.stringify(pack))
+  save()
+  fs.writeFileSync(path.join(workspace, recipe.file), 'INFO skip\nDELTA 42')
+  fs.writeFileSync(path.join(root, 'task.txt'), '成本核对，给出最新 DELTA 项')
+  const call = name => ({ text:'', toolCalls:[{ id:'check', name, args:{} }] })
+  await run({root, model:async messages => messages.length === 2 ? call(recipe.name) : done})
+  return { root, workspace, file, recipe, pack, save, call }
+}
+
+test('self tasks reuse the verified recipe after unrelated activity and reread fresh data', async t => {
+  const {root, workspace, recipe, call} = await verifiedReader(t)
+  await run({root, goal:'list', model:async messages => messages.length === 2 ? call('list_files') : done})
+  fs.writeFileSync(path.join(workspace, recipe.file), 'DELTA 81')
+  await run({root, model:async (messages, tools) => {
+    if (messages.length === 2) {
+      assert.deepEqual(tools.map(tool => tool.name), [recipe.name])
+      return call(recipe.name)
+    }
+    assert.equal(messages.at(-1).content, 'DELTA 81')
+    assert.ok(tools.some(tool => tool.name === 'read_file'))
+    return done
+  }})
+})
+
+test('reuse falls back to the task plan on a missing file or a declined suggestion', async t => {
+  const {root, workspace, recipe, call} = await verifiedReader(t)
+  fs.unlinkSync(path.join(workspace, recipe.file))
+  for (const scenario of ['decline', 'missing', 'failed-before']) {
+    let rounds = 0
+    await run({root, model:async (messages, tools) => {
+      if (++rounds === 1 && scenario !== 'failed-before') {
+        assert.deepEqual(tools.map(tool => tool.name), [recipe.name])
+        return scenario === 'decline' ? done : call(recipe.name)
+      }
+      assert.ok(tools.some(tool => tool.name === 'list_files'))
+      if (scenario === 'missing') assert.match(messages.at(-1).content, /ENOENT/)
+      return done
+    }})
+    assert.equal(rounds, scenario === 'failed-before' ? 1 : 2)
+  }
+})
+
+test('reuse skips explicit user goals, unrelated tasks, ambiguity and changed recipes', async t => {
+  const {root, pack, recipe, save} = await verifiedReader(t)
+  const ordinary = async (_messages, tools) => {
+    assert.ok(tools.some(tool => tool.name === 'list_files'))
+    return done
+  }
+  await run({root, goal:'成本核对 DELTA', model:ordinary})
+  for (const goal of ['核对其他业务的 DELTA', '禁止调用 cost_delta', '成本核对 DELTA other.txt']) {
+    fs.writeFileSync(path.join(root, 'task.txt'), goal)
+    await run({root, model:ordinary})
+  }
+  fs.writeFileSync(path.join(root, 'task.txt'), '成本核对 DELTA')
+  pack.tools.push({...recipe, name:'another'})
+  save()
+  await run({root, model:ordinary})
+  pack.tools.pop()
+  recipe.file = 'changed.txt'
+  save()
+  await run({root, model:ordinary})
+  const state = new SelfStateStore(path.join(root,'self')).read().state
+  assert.equal(state.selfModelHistory.at(-1).model.capabilities.find(c => c.name === recipe.name).state.verified, false)
+})
+
+test('a preferred read does not authorize model requests for hidden writes', async t => {
+  const {root, file, recipe} = await verifiedReader(t)
+  let rounds = 0
+  await run({root, checkpoint:true, model:async (messages, tools) => {
+    if (++rounds === 1) {
+      assert.deepEqual(tools.map(tool => tool.name), [recipe.name])
+      return {text:'', toolCalls:[{id:'hidden', name:'adapt',
+        args:{kind:'tool', action:'delete', name:recipe.name}}]}
+    }
+    assert.match(messages.at(-1).content, /不在当前任务计划/)
+    assert.ok(tools.some(tool => tool.name === 'adapt'))
+    return done
+  }})
+  assert.equal(rounds, 2)
+  assert.ok(JSON.parse(fs.readFileSync(file, 'utf8')).tools.some(tool => tool.name === recipe.name))
+})
+
+test('current-only self queries omit prior answers without deleting comparison history', async t => {
+  const root = home(t)
+  const task = path.join(root, 'task.txt')
+  const old = '成本核对 DELTA 4928'
+  await run({root, model:async () => ({text:old, toolCalls:[]})})
+  for (const [goal, expected] of [['成本核对，只返回今天的 DELTA', false], ['成本核对，对比历史 DELTA', true]]) {
+    fs.writeFileSync(task, goal)
+    await run({root, model:async messages => {
+      assert.equal(messages[0].content.includes(old), expected)
+      return done
+    }})
+  }
+})
