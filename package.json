@@ -17,11 +17,15 @@
   },
   "files": [
     "dist",
+    "docs",
+    "tools/launch-agent.mjs",
+    "tools/check-live-model.mjs",
     "src/routerplus/LICENSE",
     "src/routerplus/UPSTREAM.md"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "verify:sandbox": "npm run build && node tools/verify-sandbox.mjs",
     "prepack": "npm run build",
     "test": "npm run build && node --test test/*.test.mjs"
   },

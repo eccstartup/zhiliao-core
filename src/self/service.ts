@@ -210,16 +210,15 @@ export class ExecutorLease {
         try {
           const archiveDir = path.join(path.dirname(this.lockPath), 'lease-archive')
           fs.mkdirSync(archiveDir, { recursive: true, mode: 0o700 })
+          const latest = this.inspect()
+          if (latest?.active || latest?.owner.id !== holder?.owner.id) continue
           fs.renameSync(
             this.lockPath,
             path.join(archiveDir, `lease-${now}-${crypto.randomUUID().slice(0, 8)}.json`)
           )
         } catch {
-          try {
-            fs.unlinkSync(this.lockPath)
-          } catch {
-            /* ignore */
-          }
+          // 竞争者可能已接管，不能删除它刚发布的新锁。
+          continue
         }
         const claimed = this.claim(now)
         if (claimed.ok) {
@@ -265,10 +264,11 @@ export class ExecutorLease {
       expiresAt: now + this.ttlMs,
       released: false
     }
-    let fd: number
+    // 先写完整内容，再原子地独占发布，避免另一进程把半写入的锁当成损坏。
+    const pending = `${this.lockPath}.${owner.id}.pending`
     try {
-      fs.mkdirSync(path.dirname(this.lockPath), { recursive: true, mode: 0o700 })
-      fd = fs.openSync(this.lockPath, 'wx', 0o600)
+      atomicWrite(pending, JSON.stringify({ formatVersion: EXECUTOR_LEASE_FORMAT_VERSION, owner }, null, 2))
+      fs.linkSync(pending, this.lockPath)
     } catch (err) {
       const holder = this.inspect()
       return {
@@ -289,12 +289,12 @@ export class ExecutorLease {
           pidAlive: false
         }
       }
-    }
-    try {
-      fs.writeFileSync(fd, JSON.stringify({ formatVersion: EXECUTOR_LEASE_FORMAT_VERSION, owner }, null, 2))
-      fs.fsyncSync(fd)
     } finally {
-      fs.closeSync(fd)
+      try {
+        fs.unlinkSync(pending)
+      } catch {
+        /* 临时文件不影响已发布租约 */
+      }
     }
     this.owner = owner
     return { ok: true, owner }
@@ -486,8 +486,11 @@ export class KernelService {
   /** 用户主动停止 / 更新 / 退出：持久化停止原因，供监督者区分自动恢复。 */
   stop(reason: ExecutorStopReason = 'shutdown'): void {
     if (!this.started || !this.status) return
-    this.lease.release(reason)
-    this.owner = undefined
+    if (!this.owner || this.lease.inspect()?.owner.id !== this.owner.id) {
+      this.started = false
+      this.owner = undefined
+      return
+    }
     const now = this.options.clock?.() ?? Date.now()
     this.status = {
       ...this.status,
@@ -495,8 +498,13 @@ export class KernelService {
       userStopped: reason === 'user',
       stopReason: reason
     }
-    this.writeStatus()
-    this.started = false
+    try {
+      this.writeStatus()
+    } finally {
+      this.lease.release(reason)
+      this.owner = undefined
+      this.started = false
+    }
   }
 
   private writeStatus(): void {

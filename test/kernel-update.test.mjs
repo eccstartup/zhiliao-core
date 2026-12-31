@@ -44,6 +44,11 @@ function writeSlot(root, id, content = 'export const value = 1\n') {
     entries: { index: 'dist/index.js' },
     files: [
       {
+        path: 'package.json',
+        size: fs.statSync(path.join(dir, 'package.json')).size,
+        sha256: crypto.createHash('sha256').update(fs.readFileSync(path.join(dir, 'package.json'))).digest('hex')
+      },
+      {
         path: 'dist/index.js',
         size: fs.statSync(file).size,
         sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
@@ -169,4 +174,34 @@ test('failed candidate can be rolled back explicitly and cannot be reactivated s
   assert.equal(activateKernelSlot(root, 'slot-d').ok, false)
   failKernelCandidate(root, 'slot-d', 'again')
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('slot verification covers desktop submodules and package resolution', t => {
+  const root = tempRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { dir } = writeSlot(root, 'extra')
+  const extra = path.join(dir, 'dist', 'unexpected.js')
+  fs.writeFileSync(extra, 'export default 1')
+  assert.match(verifyKernelSlot(root, 'extra', dir).errors.join(), /未受清单保护/)
+  fs.unlinkSync(extra)
+  fs.writeFileSync(path.join(dir, 'package.json'), '{"type":"commonjs"}')
+  assert.equal(verifyKernelSlot(root, 'extra', dir).ok, false)
+})
+
+test('reactivation cannot reset trial counts and promotion rechecks files', t => {
+  const root = tempRoot()
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const fallback = path.join(root, 'default')
+  ensureKernelState(root, fallback)
+  const id = 'trial'
+  const { dir, manifest } = writeSlot(root, id)
+  registerKernelSlot(root, { id, path: dir, kernelVersion: manifest.kernelVersion })
+  assert.equal(activateKernelSlot(root, id).ok, true)
+  assert.equal(promoteKernelCandidate(root, id).ok, false)
+  assert.equal(chooseKernelSlot(root, fallback).attempt, 1)
+  assert.equal(activateKernelSlot(root, id).ok, true)
+  assert.equal(readKernelState(root).slots[id].attempts, 1)
+  fs.appendFileSync(path.join(dir, 'dist/index.js'), '// changed')
+  assert.equal(promoteKernelCandidate(root, id).ok, false)
+  assert.equal(chooseKernelSlot(root, fallback).id, 'bundled')
 })

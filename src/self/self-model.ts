@@ -67,6 +67,8 @@ export interface SelfCapabilityState {
 }
 
 export interface SelfCapabilityActivity {
+  name?: string
+  capabilityId?: string
   ok: boolean
   at: number
   message?: string
@@ -394,7 +396,7 @@ function normalizeCapabilities(
       provenance: declaredProvenance(now, contract.identity.source ?? contract.identity.provider)
     })
   }
-  for (const cap of input.capabilities ?? []) byId.set(cap.id, cap)
+  for (const cap of input.capabilities ?? []) byId.set(cap.id, { ...cap, state: { ...cap.state } })
 
   // 真实活动覆盖“已验证”和最近失败；权限类失败让“已授权”需要重新核对。
   for (const activity of input.activities ?? []) {
@@ -455,14 +457,14 @@ export function emptySelfState(): SelfState {
 export function buildSelfModel(input: SelfModelInput): SelfModel {
   const now = input.now ?? Date.now()
   const previous = input.previous
-  const normalized = normalizeCapabilities(input, now)
-  const hasCapabilitySource =
-    Boolean(input.contracts?.length) ||
-    (Array.isArray(input.catalog) ? input.catalog.length > 0 : Boolean(input.catalog)) ||
-    Boolean(input.capabilities?.length)
+  // 未提供目录时沿用旧快照，显式空目录表示所有能力均已移除。
+  const hasCapabilitySource = input.contracts !== undefined || input.catalog !== undefined || input.capabilities !== undefined
+  const normalized = normalizeCapabilities(
+    hasCapabilitySource ? input : { ...input, capabilities: previous?.capabilities }, now
+  )
   const capabilities = previous
     ? mergeCapabilityObservations(
-        hasCapabilitySource ? normalized.capabilities : previous.capabilities,
+        normalized.capabilities,
         previous,
         input.activities ?? []
       )
@@ -562,11 +564,13 @@ export function applySelfActivity(
   model: SelfModel,
   event: SelfCapabilityActivityEvent
 ): SelfModel {
+  let matched = false
   const capabilities = model.capabilities.map((cap) => {
     const matches =
       (event.capabilityId && cap.id === event.capabilityId) ||
       (event.name && cap.name === event.name && (!event.kind || cap.kind === event.kind))
     if (!matches) return cap
+    matched = true
     const next: SelfCapability = {
       ...cap,
       state: { ...cap.state },
@@ -591,7 +595,6 @@ export function applySelfActivity(
     }
     return next
   })
-  const matched = capabilities.some((cap) => cap.lastUsedAt === event.at)
   const state: SelfState = {
     ...model.state,
     recentSuccesses: event.ok
@@ -599,7 +602,7 @@ export function applySelfActivity(
       : model.state.recentSuccesses,
     recentFailures: event.ok
       ? model.state.recentFailures
-      : [{ ok: false, at: event.at, message: event.message, taskId: event.taskId, code: event.code }, ...model.state.recentFailures].slice(0, 10)
+      : [{ ...event }, ...model.state.recentFailures].slice(0, 10)
   }
   return {
     ...model,

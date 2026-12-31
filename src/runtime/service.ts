@@ -16,6 +16,7 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { run as runStandaloneTask, type RunOptions } from '../standalone.js'
+import { sensitiveHit } from '../memory.js'
 import { registerCodeCapability } from '../code/tools.js'
 import { createNodeCodeWorkspaceHost } from '../code/node-host.js'
 import type { CodeWorkspaceHost } from '../code/types.js'
@@ -109,9 +110,9 @@ export interface StandaloneGrowthOptions {
 export interface StandaloneCodeExecutionOptions {
   /** 是否向最小任务提供内核代码能力包（工作区读写 / 补丁 / 验证，受控命令）。默认 true。 */
   enabled?: boolean
-  /** 宿主允许的代码命令前缀；默认 node / npm / npx / git / python3。 */
+  /** 宿主允许的代码命令前缀；默认禁用命令，授权解释器等同于授权任意本机代码。 */
   allowedCommands?: string[]
-  /** 代码命令是否允许联网；默认 false。 */
+  /** 联网策略声明，实际隔离由宿主提供。 */
   networkAllowed?: boolean
 }
 
@@ -127,18 +128,21 @@ export interface StandaloneRuntimeOptions {
   intervalMs?: number
   /** 扩展运行时策略；默认 defaultExtensionPolicy(home/workspace)。 */
   extensionPolicy?: ExtensionPermissionPolicy
+  offlineSandbox?: boolean
   /** 单次任务超时；默认 180 秒。 */
   runTimeoutMs?: number
   /** 续租间隔；默认 10 秒。 */
   heartbeatMs?: number
   kernelVersion?: string
+  managedRestart?: boolean
+  onTickComplete?: (healthy: boolean) => void
   /** 测试 / 客户端回调；事件也会写入 runtime/events.jsonl。 */
   onEvent?: (event: StandaloneRuntimeEvent) => void
   /** 已形成的第 4 层演化记录可由默认运行时自动获取扩展。 */
   growth?: StandaloneGrowthOptions
   /** 空闲时的自动反思（形成意图与演化目标）。 */
   reflection?: StandaloneReflectionOptions
-  /** 受控代码执行（基础工作区）；默认开启，命令白名单、无网络。 */
+  /** 受控代码执行（基础工作区）；默认开启文件操作，命令执行另行授权。 */
   codeExecution?: StandaloneCodeExecutionOptions
   /** 认证本地客户端 API；默认关闭，zhiliao-core service 显式开启。 */
   clientApi?: { enabled?: boolean; port?: number }
@@ -211,7 +215,7 @@ export class StandaloneRuntime {
   private heartbeatTimer?: NodeJS.Timeout
   private stopReason: 'user' | 'update' | 'shutdown' | 'error' = 'shutdown'
   private stopped = false
-  private lastGrowthPlan?: string
+  private readonly startupFailures: string[] = []
 
   constructor(options: StandaloneRuntimeOptions) {
     this.options = options
@@ -220,17 +224,18 @@ export class StandaloneRuntime {
     fs.mkdirSync(this.workspace, { recursive: true, mode: 0o700 })
     if (options.codeExecution?.enabled !== false) {
       // 默认最小运行时的受控代码环境：只允许在它自己的工作区读写，
-      // 命令按宿主白名单执行，默认不联网；它不是系统级沙箱。
+      // 命令默认禁用，宿主开放命令后需自行隔离进程。
       this.codeHost = createNodeCodeWorkspaceHost({
         root: this.workspace,
         trusted: true,
         permission: 'granted',
-        allowedCommands: options.codeExecution?.allowedCommands ?? ['node', 'npm', 'npx', 'git', 'python3'],
+        allowedCommands: options.codeExecution?.allowedCommands ?? [],
         networkAllowed: options.codeExecution?.networkAllowed === true
       })
     }
     this.extensions = new ExtensionRuntime({
       root: path.join(this.home, 'extensions'),
+      offlineSandbox: options.offlineSandbox,
       workspaceRoot: this.workspace,
       ...(options.extensionPolicy ? { policy: options.extensionPolicy } : { policy: defaultExtensionPolicy(this.workspace) })
     })
@@ -285,11 +290,13 @@ export class StandaloneRuntime {
   }
 
   private writeStatus(): void {
+    if (this.kernel.current && this.kernel.lease.inspect()?.owner.id !== this.kernel.current.ownerId) return
     this.status.updatedAt = Date.now()
     this.status.extensions = this.extensions.list()
     this.status.degraded = this.status.extensions
       .filter((item) => item.status === 'failed' || item.health === 'error')
       .map((item) => `${item.id}：${item.healthReason ?? '扩展不可用'}`)
+    this.status.degraded.push(...this.startupFailures)
     try {
       atomicWrite(this.statusFile, JSON.stringify(this.status, null, 2))
     } catch {
@@ -301,6 +308,9 @@ export class StandaloneRuntime {
   async tick(): Promise<{ ok: boolean; result?: string; error?: string }> {
     this.controller.signal.throwIfAborted()
     const startedAt = Date.now()
+    this.status.idle = false
+    this.status.ticks += 1
+    this.status.lastTickAt = startedAt
     let detach: (() => void) | undefined
     try {
       const signal = this.options.signal
@@ -312,6 +322,7 @@ export class StandaloneRuntime {
         : AbortSignal.any([this.controller.signal, AbortSignal.timeout(this.options.runTimeoutMs ?? 180_000)])
       const runOptions: RunOptions = {
         root: this.home,
+        checkpoint: true,
         model: this.options.model,
         signal,
         ...(this.options.goal !== undefined ? { goal: this.options.goal } : {}),
@@ -320,29 +331,29 @@ export class StandaloneRuntime {
           // 每次任务把当前真正启用的扩展工具接回能力表；extensions 自己持有进程。
           const attachment = this.extensions.attach(registry)
           detach = attachment.detach
-          if (this.codeHost) registerCodeCapability(registry, { host: this.codeHost, authorized: true })
+          if (this.codeHost) registerCodeCapability(registry, {
+            host: this.codeHost,
+            authorized: true,
+            verification: Boolean(this.options.codeExecution?.allowedCommands?.length)
+          })
           void memory
         }
       }
       const result = await runStandaloneTask(runOptions)
-      this.status.ticks += 1
-      this.status.lastTickAt = startedAt
       this.status.lastTickOk = true
-      this.status.idle = false
       delete this.status.lastError
-      this.emit({ type: 'tick', at: startedAt, detail: result.slice(0, 300) })
-      this.kernel.heartbeat({
+      this.emit({ type: 'tick', at: startedAt, detail: sensitiveHit(result) ? '（已省略敏感内容）' : result.slice(0, 300) })
+      const renewed = this.kernel.heartbeat({
         degraded: this.status.degraded,
-        lastSelfCheck: { verdict: 'healthy', detail: `tick ${this.status.ticks}` }
+        lastSelfCheck: { verdict: this.status.degraded.length ? 'degraded' : 'healthy', detail: `tick ${this.status.ticks}` }
       })
-      await this.reflectOnce()
-      await this.processPendingEvolutions()
+      if (this.kernel.current && !renewed) this.controller.abort()
+      if (!this.controller.signal.aborted) await this.reflectOnce()
+      if (!this.controller.signal.aborted) await this.processPendingEvolutions()
       this.writeStatus()
       return { ok: true, result }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      this.status.ticks += 1
-      this.status.lastTickAt = startedAt
       this.status.lastTickOk = false
       this.status.lastError = message.slice(0, 500)
       this.emit({ type: 'error', at: startedAt, detail: message.slice(0, 500) })
@@ -445,13 +456,16 @@ export class StandaloneRuntime {
     const trigger = [...due].sort(
       (a, b) => severity[b.severity] - severity[a.severity] || priority(b) - priority(a)
     )[0]!
-    const reflect = reflection.reflect ?? createModelReflector({ model: this.options.model })
+    const reflect = reflection.reflect ?? createModelReflector({ model: this.options.model, signal: this.controller.signal })
     const budget: ReflectionBudget = defaultReflectionBudget({
       modelCallsRemaining: maxPerDay - persisted.callsToday,
       maxPerHour: Math.max(1, maxPerDay),
       ...(persisted.lastAttemptAt !== undefined ? { lastReflectionAt: persisted.lastAttemptAt } : {})
     })
     persisted.lastAttemptAt = now
+    // 调用前预留额度，防止模型异常或进程中断后重复消费。
+    persisted.callsToday += 1
+    this.writeReflectionState(persisted)
     try {
       const result = await runReflection({
         trigger,
@@ -460,7 +474,7 @@ export class StandaloneRuntime {
         budget,
         now
       })
-      persisted.callsToday += result.ran ? 1 : 0
+      if (!result.ran) persisted.callsToday -= 1
       persisted.lastOutcome = result.outcome?.kind ?? 'no-change'
       if (result.ran && result.outcome) {
         const manager = new EvolutionManager({ store })
@@ -488,7 +502,6 @@ export class StandaloneRuntime {
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
-      persisted.callsToday += 1
       persisted.lastError = message.slice(0, 300)
       this.emit({ type: 'reflection', at: now, detail: `反思失败：${message.slice(0, 300)}` })
     } finally {
@@ -507,8 +520,11 @@ export class StandaloneRuntime {
     if (!store.exists()) return
     const read = store.read()
     if (!read.ok) return
-    const manager = new EvolutionManager({ store })
+    const maxAttempts = Number.isInteger(growth.maxAttempts)
+      ? Math.max(1, Math.min(5, growth.maxAttempts!)) : 2
+    const manager = new EvolutionManager({ store, maxAttempts })
     for (const evolution of read.state.evolutions) {
+      this.controller.signal.throwIfAborted()
       if (evolution.rung !== 4) continue
       if (evolution.pendingApproval?.extensionId) {
         const reconciled = reconcileExtensionGrowthApproval({
@@ -539,20 +555,18 @@ export class StandaloneRuntime {
       ) {
         continue
       }
-      const planResult = buildExtensionAcquisitionPlan({ evolution })
-      if (!planResult.ok) continue
-      const plan = planResult.plan
-      if (evolution.status === 'executing' && evolution.attempts >= plan.constraints.maxAttempts) {
+      // 已经开始的尝试也占用预算，崩溃后不能无限重试。
+      const remaining = maxAttempts - evolution.attempts
+      if (remaining <= 0) {
+        manager.completeEvolution(evolution.id, { ok: false, failureReason: '演化尝试次数已用尽' })
         continue
       }
-      if (growth.maxAttempts !== undefined) {
-        plan.constraints.maxAttempts = Math.max(1, Math.min(5, growth.maxAttempts))
-      }
-      if (evolution.attempts >= plan.constraints.maxAttempts) continue
-      if (this.lastGrowthPlan === plan.id) continue
-      this.lastGrowthPlan = plan.id
+      const planResult = buildExtensionAcquisitionPlan({ evolution, maxAttempts: remaining })
+      if (!planResult.ok) continue
+      const plan = planResult.plan
       const result = await runExtensionGrowth({
         plan,
+        signal: this.controller.signal,
         runtime: this.extensions,
         author: growth.author,
         evolution: { manager, id: evolution.id },
@@ -607,7 +621,7 @@ export class StandaloneRuntime {
       const ok = this.kernel.heartbeat({
         degraded: this.status.degraded,
         lastSelfCheck: {
-          verdict: this.status.lastTickOk === false ? 'degraded' : 'healthy',
+          verdict: this.status.lastTickOk === false || this.status.degraded.length ? 'degraded' : 'healthy',
           detail: this.status.lastTickOk === false ? this.status.lastError : undefined
         }
       })
@@ -627,6 +641,7 @@ export class StandaloneRuntime {
    * 本进程只能作为客户端读取状态。
    */
   async start(): Promise<{ ok: boolean; reason?: string }> {
+    if (this.stopped || this.kernel.current) return { ok: false, reason: '本服务实例已启动过' }
     const started = this.kernel.start()
     if (!started.ok) return { ok: false, reason: started.reason }
     this.clearStaleRunLock()
@@ -642,6 +657,7 @@ export class StandaloneRuntime {
           kernelService: KernelService.readStatus(path.join(this.home, 'kernel-service')) ?? null
         }),
         stop: (reason) => this.stop(reason),
+        ...(this.options.managedRestart ? { restart: () => this.stop('update') } : {}),
         ...(typeof this.options.clientApi.port === 'number' ? { port: this.options.clientApi.port } : {})
       })
       const apiStarted = await clientApi.start()
@@ -653,6 +669,7 @@ export class StandaloneRuntime {
         })
       } else {
         this.emit({ type: 'error', at: Date.now(), detail: apiStarted.reason ?? '本地客户端 API 启动失败' })
+        this.startupFailures.push(apiStarted.reason ?? '客户端 API 启动失败')
         this.status.lastError = apiStarted.reason
       }
     }
@@ -663,6 +680,7 @@ export class StandaloneRuntime {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       this.emit({ type: 'error', at: Date.now(), detail: `扩展运行时初始化失败：${message}` })
+      this.startupFailures.push(`扩展运行时初始化失败：${message}`)
       this.status.lastError = message
     }
     this.startHeartbeat()
@@ -714,7 +732,8 @@ export class StandaloneRuntime {
     }
     try {
       while (!this.controller.signal.aborted) {
-        await this.tick()
+        const result = await this.tick()
+        if (!this.controller.signal.aborted) this.options.onTickComplete?.(result.ok && !this.status.degraded.length)
         ticks += 1
         if (this.options.maxTicks !== undefined && ticks >= this.options.maxTicks) break
         this.status.idle = true

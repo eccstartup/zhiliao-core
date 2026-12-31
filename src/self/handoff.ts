@@ -299,14 +299,12 @@ export async function recoverAfterUpdate(input: {
   if (!read.ok) {
     steps.push({ id: 'read-handoff', ok: false, detail: read.message })
     manualAttention.push(`交接状态无法读取：${read.message}`)
-    const model = await input.host.perceive()
     return {
       ok: false,
       steps,
       identityContinuous: false,
       effects: [],
       unknownEffectsRemaining: [],
-      model,
       changes: [],
       manualAttention,
       nextActions: ['修复或人工确认交接状态后再继续；不要自动重放未知副作用'],
@@ -320,35 +318,19 @@ export async function recoverAfterUpdate(input: {
     try {
       model = await input.host.perceive()
     } catch (err) {
-      model = {
-        schemaVersion: 1,
-        revision: 1,
-        generatedAt: now,
-        identity: {
-          id: currentState.ok ? currentState.state.identity.id : 'unknown',
-          name: currentState.ok ? currentState.state.identity.name : '未知',
-          purpose: '',
-          values: [],
-          coreVersion: input.kernelVersion,
-          host: { kind: 'unknown' },
-          provenance: { source: 'inferred', observedAt: now }
-        },
-        capabilities: [],
-        boundaries: [],
-        environment: { hostType: 'unknown', provenance: { source: 'inferred', observedAt: now } },
-        state: { commitments: [], evolutionGoals: [], runningTasks: [], pendingApprovals: [], pendingQuestions: [], recentSuccesses: [], recentFailures: [] },
-        peers: [],
-        health: { degradedCapabilities: [] },
-        unknowns: [`首次感知失败：${err instanceof Error ? err.message : String(err)}`],
-        issues: [],
-        provenance: { source: 'inferred', observedAt: now }
+      const detail = `启动感知失败：${err instanceof Error ? err.message : String(err)}`
+      steps.push({ id: 'perceive', ok: false, detail })
+      return {
+        ok: false, steps, identityContinuous: currentState.ok, effects: [],
+        unknownEffectsRemaining: [], changes: [], manualAttention: [detail],
+        nextActions: ['修复感知来源后重试'], resumedCommitments: []
       }
     }
     steps.push({ id: 'perceive', ok: true, detail: '已完成启动感知' })
     return {
-      ok: true,
+      ok: currentState.ok,
       steps,
-      identityContinuous: true,
+      identityContinuous: currentState.ok,
       effects: [],
       unknownEffectsRemaining: [],
       model,
@@ -398,6 +380,14 @@ export async function recoverAfterUpdate(input: {
     detail: continuity.problems.length ? continuity.problems.join('；') : '身份、承诺、意图与演化记录连续'
   })
   for (const problem of continuity.problems) manualAttention.push(problem)
+
+  if (!identityContinuous) {
+    return {
+      ok: false, handoff, steps, identityContinuous, continuity, effects: [],
+      unknownEffectsRemaining: handoff.unknownExternalEffects, changes: [], manualAttention,
+      nextActions: ['先核对交接身份，禁止跨身份查询或恢复任务'], resumedCommitments: []
+    }
+  }
 
   // 2. 核对未知副作用：只查证，不自动重做。
   const effects: RecoveryReport['effects'] = []
@@ -488,15 +478,15 @@ export async function recoverAfterUpdate(input: {
   }
 
   // 更新连续自我里的自我模型历史与恢复位置。
-  if (identityContinuous) {
+  // 宿主单独判断版本预期；身份和副作用已核对时仍应归档，避免每次启动重复恢复。
+  const recovered = continuity.problems.length === 0 && !remaining.length
+  if (recovered) {
     try {
-      input.store.recordSelfModel(model, `更新后恢复：${handoff.kernelVersion} → ${input.kernelVersion}`)
-      input.store.recordResume({
-        at: now,
-        note: `更新后恢复：内核 ${handoff.kernelVersion} → ${input.kernelVersion}`,
-        ...(state.commitments.find((c) => c.status === 'open')?.nextStep
-          ? { nextStep: state.commitments.find((c) => c.status === 'open')?.nextStep }
-          : {})
+      const nextStep = state.commitments.find((c) => c.status === 'open')?.nextStep
+      const note = `更新后恢复：内核 ${handoff.kernelVersion} → ${input.kernelVersion}`
+      input.store.recordSelfModel(model, note, {
+        completed: false,
+        resume: { at: now, note, ...(nextStep ? { nextStep } : {}) }
       })
       steps.push({ id: 'record', ok: true, detail: '已把更新后的自我模型与恢复位置写入连续自我' })
     } catch (err) {
@@ -522,7 +512,7 @@ export async function recoverAfterUpdate(input: {
   }
   if (!nextActions.length) nextActions.push('没有未完成的承诺；按当前目标开始新的行动')
 
-  const ok = identityContinuous && continuity.problems.length === 0 && remaining.length === 0
+  const ok = recovered && steps.some((step) => step.id === 'record' && step.ok)
   // 恢复成功后归档交接；未完全成功时保留现场供核对。
   let archivedHandoff: string | undefined
   if (ok) {

@@ -40,6 +40,7 @@ import { EXTENSION_RUNNER_FILENAME, EXTENSION_RUNNER_SOURCE } from './extension-
 import { EXTENSION_GUARD_FILENAME, EXTENSION_GUARD_SOURCE } from './extension-guard-source.js'
 import {
   buildExtensionSandbox,
+  offlineExtensionCommand,
   canonicalPath,
   detectExtensionSandboxCapabilities,
   type ExtensionNetworkPolicy,
@@ -111,6 +112,7 @@ export interface ExtensionRuntimeOptions {
   logger?: (message: string) => void
   /** 宿主注入的 Node 可执行文件；默认 process.execPath（测试可用 process.execPath）。 */
   nodePath?: string
+  offlineSandbox?: boolean
   /** 测试注入。 */
   sandboxCapabilities?: ExtensionSandboxCapabilities
   /** 测试注入。 */
@@ -554,6 +556,7 @@ export class ExtensionRuntime {
   private readonly clock: () => number
   private readonly logger: (message: string) => void
   private readonly nodePath: string
+  private readonly offlineSandbox: boolean
   private readonly capabilities: ExtensionSandboxCapabilities
   private readonly spawnProcess: typeof spawn
   private readonly defaultLimits: ExtensionLimits
@@ -576,6 +579,7 @@ export class ExtensionRuntime {
     this.workspaceRoot = options.workspaceRoot ? path.resolve(options.workspaceRoot) : undefined
     this.clock = options.clock ?? (() => Date.now())
     this.logger = options.logger ?? (() => undefined)
+    this.offlineSandbox = options.offlineSandbox === true
     this.nodePath = options.nodePath ?? process.execPath
     this.capabilities = options.sandboxCapabilities ?? detectExtensionSandboxCapabilities()
     this.spawnProcess = options.spawnProcess ?? spawn
@@ -858,7 +862,7 @@ export class ExtensionRuntime {
         grantedScopes: tempScopes,
         memoryMb: manifest.limits?.memoryMb ?? this.defaultLimits.memoryMb,
         capabilities: this.capabilities,
-        allowUnenforcedPermissions: true,
+        allowUnenforcedPermissions: policy.allowUnenforcedPermissions === true,
         commandAllowlist: policy.commandAllowlist,
         networkPolicy: policy.networkPolicy,
         guardFile: this.guardFile,
@@ -1005,6 +1009,7 @@ export class ExtensionRuntime {
     const checks: ExtensionIntegrationResult['checks'] = []
     const errors: string[] = []
     for (const check of toRun) {
+      options.signal?.throwIfAborted()
       if (options.onlyDeferred !== false && !deferredKeys.has(`${check.tool}\u0000${check.name}`)) continue
       const controller = new AbortController()
       const onAbort = (): void => controller.abort()
@@ -1324,7 +1329,19 @@ export class ExtensionRuntime {
     this.ensureDir(dataDir)
     const canonicalDataDir = canonicalPath(dataDir)
     if (this.prepareRunner) this.ensureRunner()
-    const granted = this.grantedFor(record, policy)
+    // 宿主预授权是上限。每个版本仅取得清单请求且实际获准的范围。
+    const available = this.grantedFor(record, policy)
+    const granted = collectExtensionPermissions(manifest).scopes.filter(scope =>
+      !missingExtensionPermissions([scope], available).length)
+    for (const scope of granted) {
+      if (scope.kind !== 'filesystem' || !scope.scope.startsWith('path:')) continue
+      const resolved = { ...scope, scope: 'path:' + canonicalPath(scope.scope.slice(5)) }
+      const realGrants = available.map(item => item.scope.startsWith('path:')
+        ? { ...item, scope: 'path:' + canonicalPath(item.scope.slice(5)) } : item)
+      if (missingExtensionPermissions([resolved], realGrants).length) {
+        return { ok: false, code: 'unsupported_permission', reason: '扩展路径越出授权目录' }
+      }
+    }
     const extensionDir = canonicalPath(this.versionDir(id, version))
     const sandbox = buildExtensionSandbox({
       extensionDir,
@@ -1686,6 +1703,7 @@ export class ExtensionRuntime {
         error: message,
         meta: {
           extension: info.extensionId,
+          effect: { status: 'unknown' },
           errorCode: /超时|timeout/i.test(message)
             ? 'timed_out'
             : /取消|abort/i.test(message)
@@ -1709,7 +1727,10 @@ export class ExtensionRuntime {
     }
   ): Promise<ChildHandle> {
     return new Promise<ChildHandle>((resolve, reject) => {
-      const child = this.spawnProcess(this.nodePath, [...sandbox.args, canonicalPath(this.runnerFile)], {
+      const args = [...sandbox.args, canonicalPath(this.runnerFile)]
+      const [command, argv] = this.offlineSandbox
+        ? offlineExtensionCommand(this.nodePath, args) : [this.nodePath, args] as const
+      const child = this.spawnProcess(command, argv, {
         cwd: sandbox.cwd,
         env: sandbox.env,
         stdio: ['pipe', 'pipe', 'pipe']
@@ -1916,7 +1937,7 @@ export class ExtensionRuntime {
         reapTimer.unref?.()
       }
       const onAbort = () => {
-        cancelThenReap('aborted')
+        cancelThenReap(signal?.reason?.name === 'TimeoutError' ? 'timeout' : 'aborted')
       }
       const timer = setTimeout(() => {
         cancelThenReap('timeout')

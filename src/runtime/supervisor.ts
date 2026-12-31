@@ -17,6 +17,8 @@ export interface StandaloneSupervisorOptions {
   home: string
   /** 启动服务进程的命令与参数（例如 [node, cli.js, 'service']）。 */
   command: string[]
+  /** 受管 CLI 在每次启动前验签选槽，普通嵌入宿主保持原有更新停止语义。 */
+  selectLaunch?: () => { command: string[]; env?: Record<string, string> }
   cwd?: string
   env?: Record<string, string>
   /** 子进程退出后的重启间隔；默认 3 秒。 */
@@ -65,8 +67,7 @@ function appendEvent(home: string, event: Record<string, unknown>): void {
 export async function runStandaloneSupervisor(
   options: StandaloneSupervisorOptions
 ): Promise<StandaloneSupervisorResult> {
-  const [command, ...args] = options.command
-  if (!command) return { ok: false, restarts: 0, reason: '没有要启动的命令' }
+  if (!options.command[0]) return { ok: false, restarts: 0, reason: '没有要启动的命令' }
   const home = path.resolve(options.home)
   const leaseRoot = path.join(home, 'kernel-service')
   const restartDelayMs = options.restartDelayMs ?? 3000
@@ -89,34 +90,37 @@ export async function runStandaloneSupervisor(
   }
   try {
     while (!stop.signal.aborted) {
-      emit('start', options.command.join(' '))
+      const launch = options.selectLaunch?.()
+      const [command, ...args] = launch?.command ?? options.command
+      if (!command) throw new Error('没有要启动的命令')
+      emit('start', command)
+      const childOptions = {
+        cwd: options.cwd ?? home,
+        env: { ...process.env, ...options.env, ...launch?.env, ZHILIAO_HOME: home },
+        stdio: 'inherit' as const
+      }
       const child = options.spawnProcess
-        ? options.spawnProcess(command, args, {
-            cwd: options.cwd ?? home,
-            env: { ...process.env, ...(options.env ?? {}) },
-            stdio: 'inherit'
-          })
-        : spawn(command, args, {
-            cwd: options.cwd ?? home,
-            env: { ...process.env, ...(options.env ?? {}) },
-            stdio: 'inherit'
-          })
+        ? options.spawnProcess(command, args, childOptions)
+        : spawn(command, args, childOptions)
       const exit = await new Promise<{ code: number | null; signal: string | null }>((resolve) => {
         let settled = false
         const finish = (code: number | null, signal: string | null) => {
           if (settled) return
           settled = true
+          stop.signal.removeEventListener('abort', terminate)
           resolve({ code, signal })
         }
         child.once('exit', (code, signal) => finish(code, signal))
         child.once('error', () => finish(null, null))
-        if (stop.signal.aborted) {
+        const terminate = () => {
           try {
             child.kill('SIGTERM')
           } catch {
             /* ignore */
           }
         }
+        if (stop.signal.aborted) terminate()
+        else stop.signal.addEventListener('abort', terminate, { once: true })
       })
       emit('exit', `code=${exit.code ?? 'null'} signal=${exit.signal ?? 'null'}`)
       if (stop.signal.aborted) {
@@ -125,7 +129,13 @@ export async function runStandaloneSupervisor(
       }
       // 用户明确停止后监督者不应再拉起服务。
       const stopped = ExecutorLease.stoppedReason(leaseRoot)
-      if (stopped && (stopped.reason === 'user' || stopped.reason === 'update')) {
+      if (stopped?.reason === 'update' && options.selectLaunch && stopped.owner.pid === child.pid) {
+        emit('restart', '更新交接完成，重新选择已验证的版本')
+        consecutiveFailures = 0
+        continue
+      }
+      if (stopped && (stopped.reason === 'user' || stopped.reason === 'update') &&
+          (child.pid === undefined || stopped.owner.pid === child.pid)) {
         reason = stopped.reason === 'user' ? 'user-stop' : 'update-stop'
         emit('stop', reason)
         break
@@ -139,6 +149,7 @@ export async function runStandaloneSupervisor(
       }
       emit('restart', `第 ${restarts} 次，${restartDelayMs}ms 后`)
       await wait(restartDelayMs, stop.signal)
+      if (stop.signal.aborted) reason = 'stopped-by-signal'
     }
   } finally {
     options.signal?.removeEventListener('abort', onStop)

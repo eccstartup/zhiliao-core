@@ -1,9 +1,9 @@
 # zhiliao-core
 
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22-339933)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D26-339933)](https://nodejs.org)
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 
-Node.js 22+ 智能体内核：自带会话与上下文管理、工具注册表、技能解析、长期记忆、统一能力层、连续自我与自我演化，以及可隔离运行的可执行扩展。它可以作为命令行程序运行，也可以由宿主注入模型、工具和存储后嵌入自己的应用。
+Node.js 26+ 智能体内核：自带会话与上下文管理、工具注册表、技能解析、长期记忆、统一能力层、连续自我与自我演化，以及可隔离运行的可执行扩展。它可以作为命令行程序运行，也可以由宿主注入模型、工具和存储后嵌入自己的应用。
 
 运行时无第三方 npm 依赖。分层与模块细节见 [架构文档](docs/ARCHITECTURE.md)。
 
@@ -45,7 +45,7 @@ zhiliao-core run '观察环境，创建一个筛选工作区中 Markdown 文件�
 
 直接运行也会初始化。无参数时执行一次 `task.txt`，初始内容为「基于你的上下文，做点你想做的事情」。默认上限 12 轮、每轮 16 次工具调用、180 秒。自驱任务的最终文本按经历保存，敏感信息检查和长度限制与记忆写入相同。
 
-`run` 会加载已启用的扩展，并挂载工作区代码能力：读写/打补丁/验证都在自己的 `workspace/` 内，命令按白名单（`node`、`npm`、`npx`、`git`、`python3`）执行，默认不联网。
+`run` 会加载已启用的扩展，默认允许在自己的 `workspace/` 内读写和打补丁，关闭 `code_verify` 和 Git 子进程。扩展验证仍由扩展运行时按授权策略执行。
 
 ## 命令行
 
@@ -55,7 +55,11 @@ zhiliao-core run '观察环境，创建一个筛选工作区中 Markdown 文件�
 | `zhiliao-core run [任务]` | 执行一次任务；省略任务时读 `task.txt` |
 | `zhiliao-core service [间隔毫秒]` | 无窗口常驻：租约、调度、扩展、反思与自动获取；间隔默认 60000 |
 | `zhiliao-core supervise` | 在服务进程之外保活，识别崩溃重启并尊重显式停止 |
-| `zhiliao-core status` | 读取运行时与内核服务状态 |
+| `zhiliao-core status` | 读取运行时、断点和内核服务状态 |
+| `zhiliao-core resolve <编号> applied/not_applied` | 在外部核对后记录操作已生效或未生效 |
+| `zhiliao-core restart` | 请求受管服务重启并重新选择版本 |
+| `zhiliao-core stop` | 通过认证接口停止服务和监督器，下次登录保持停止 |
+| `zhiliao-core kernel status/activate/rollback` | 查询版本、选择已登记候选或回退试运行版本 |
 | `zhiliao-core ext verify <目录>` | 校验扩展结构、契约一致性与清单中的只读验证用例 |
 | `zhiliao-core ext install <目录> [--no-activate] [--approve]` | 验证通过后装入受管目录 |
 | `zhiliao-core ext list` / `describe` | 列出扩展 / 查看记录、工具与能力描述 |
@@ -65,6 +69,14 @@ zhiliao-core run '观察环境，创建一个筛选工作区中 Markdown 文件�
 | `zhiliao-core ext restart <id>` | 重启扩展子进程 |
 
 常驻服务相关环境变量：`ZHILIAO_SERVICE_INTERVAL_MS`、`ZHILIAO_EXTENSION_GROWTH=0`（关闭扩展自动获取）、`ZHILIAO_REFLECTION_MIN_INTERVAL_MS`、`ZHILIAO_REFLECTION_MAX_PER_DAY`。
+
+### 更新和重启
+
+常驻服务使用同一个 `ZHILIAO_HOME` 重启时，会恢复身份、承诺、扩展、演化预算和未完成的工具回合。已确认写入会在恢复任务中去重。结果不明的写入会暂停任务，核对后通过 `resolve` 继续。模型流从请求边界重新发起。
+
+`supervise` 支持崩溃重启和签名版本切换。在已构建的源码仓库中用 `node tools/stage-kernel.mjs` 构建并登记候选，`kernel activate <id>` 选择候选，`restart` 请求受管重启，`kernel status` 查看观察与转正状态。用户主动停止会结束监督循环。
+
+详见[运行与恢复指南](docs/RECOVERY.md)和[架构审计记录](docs/AUDIT.md)。指南包含 macOS 登录启动、扩展离线隔离和真实模型验收。
 
 ## 身份与数据目录
 
@@ -307,14 +319,14 @@ export async function createExtension(context) {
 - 扩展在独立 Node 子进程运行，宿主用 Node 权限模型（Node 26+）限制文件范围 / 联网 / 子进程，并限制内存、调用超时与进程崩溃隔离；`console` / `stdout` 输出转成日志，不进入协议。
 - 权限边界由 `extension-policy.json`（默认在工作区读写范围内自动启用，`autoGrow` 默认开）和每次显式批准决定；超出预授权的扩展返回 `needs_approval` 并列出缺少范围，不会自行授予。凭据只声明名称，值由宿主在调用时提供。
 - 更细的权限可以由宿主在 `extension-policy.json` 里收窄：`commandAllowlist` 只允许指定的可执行文件名或前缀（例如 `node`、`npm test`、`bash scripts/package.sh`，空数组拒绝全部），`networkPolicy.domains` 只允许指定的主机名 / IP / `*.example.com` 通配，`networkPolicy.proxy` 只允许直连指定代理并设置标准代理环境变量。守卫在扩展模块加载前包住 `child_process` / `net` 的公开入口，命令、域名或代理不在策略内会以 `ERR_ZHILIAO_COMMAND_NOT_ALLOWED` / `ERR_ZHILIAO_NETWORK_NOT_ALLOWED` 失败；没有配置这些字段时沿用已授权的整个命令 / 网络范围。
-- 默认服务向每个最小任务提供内核代码能力包：只在自己的工作区读写 / 打补丁 / 验证，命令按白名单执行、默认不联网（可用 `codeExecution` 收窄或关闭）。
+- 独立服务默认只开放代码工作区文件操作。嵌入宿主可以通过 `codeExecution.allowedCommands` 显式授权验证命令。授权解释器或包管理器可能允许任意本机代码执行。`networkAllowed` 只声明策略，进程文件和联网隔离需要宿主提供。使用底层 `createNodeCodeWorkspaceHost` 时传入 `allowedCommands: []` 可禁用命令，省略该选项会允许命令。
 - 默认服务会在空闲时按内核的反思触发 / 预算形成意图与演化目标；第 4 层（可执行扩展代码）目标会进入「作者 → 工作区写入 → 隔离验证 → 安装启用 → 刷新自我模型」的获取闭环，下次任务即可使用。
 - 安全边界：Node 权限模型不能强制的权限默认拒绝启用；白名单守卫是进程内的策略层，不是系统级沙箱；隔离验证只运行只读用例；第三方 hooks 不执行。更多实现细节见 [架构文档](docs/ARCHITECTURE.md)。
 
 ## 自更新内核、客户端 API 与事件源
 
 - **内核版本槽与自更新**：`src/self/kernel-update.ts` 是内核自更新的权威状态机：清单校验、逐文件哈希、本机 Ed25519 签名 / 验签、`current / stable / candidate / slots`、观察期提升与回滚；`src/kernel.ts` 声明宿主 API 版本、兼容常量与 `runKernelSelfCheck()`。`tools/kernel-builder.mjs` 用随应用携带的 TypeScript 工具链编译源码、运行全部测试并生成清单；桌面应用把源码、测试、Node 26、TypeScript 与构建器作为 `Resources/kernel` 发布，稳定引导按 userData 版本槽加载可替换内核，不要求开发仓库路径。宿主只需在引导阶段内联一份固定副本，坏内核无法破坏回退。
-- **认证本地客户端 API**：`zhiliao-core service` 默认开启仅绑定 `127.0.0.1` 的 HTTP API（`ZHILIAO_CLIENT_API=0` 关闭，`ZHILIAO_CLIENT_API_PORT` 指定端口）。端点 / bearer token 写在 `runtime/client-api.json`（0600），提供 `GET /v1/status`、`GET /v1/events?since=&limit=`、`POST /v1/control {"action":"stop","reason":"user"|"shutdown"}`；没有任意任务 / 模型 / 扩展安装入口，客户端断开 / 重连不影响服务。
+- **认证本地客户端 API**：`zhiliao-core service` 默认开启仅绑定 `127.0.0.1` 的 HTTP API（`ZHILIAO_CLIENT_API=0` 关闭，`ZHILIAO_CLIENT_API_PORT` 指定端口）。端点 / bearer token 写在 `runtime/client-api.json`（0600），提供 `GET /v1/status`、`GET /v1/events?since=&limit=`、`POST /v1/control {"action":"stop","reason":"user"|"shutdown"}`，受管服务还支持 `{"action":"restart"}`；没有任意任务 / 模型 / 扩展安装入口，客户端断开 / 重连不影响服务。
 - **事件源唤醒**：`StandaloneRuntime` 支持 `eventSources: { watchPaths, debounceMs }`，CLI 用 `ZHILIAO_WATCH_PATHS`；文件 / 目录变化只提前唤醒正常 tick，仍受同一权限、预算和单执行者约束。
 - **扩展运行时增强**：按扩展 id 隔离的凭据注入（`credentialValuesByExtension`）、按工具停用投影（`disabledTools`）、协作取消（`cancel` 消息 / `context.signal`）、有界进度（`context.progress`，每次调用最多 200 条）与 `partial` 结果；安装前只跑只读无副作用用例，写入 / 网络 / 凭据用例在批准后由 `verifyActiveExtension` 在真实环境运行并记录未自动验证行为。缺少凭据的扩展保持停用并标记 `needs-config`。
 - **反思与获取预算**：反思触发支持 `manual`；桌面宿主对第 4 层扩展获取的作者模型调用单独按每日调用次数 / token / 费用预算计量并记录每次 usage。

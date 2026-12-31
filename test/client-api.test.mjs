@@ -81,3 +81,25 @@ test('local client API requires its bearer token, only binds loopback, and pages
 test('a service without clientApi does not expose a local endpoint', () => {
   assert.equal(readClientApiDescriptor(path.join(os.tmpdir(), 'zhiliao-no-client-api')), undefined)
 })
+
+test('successful tasks cannot certify an update if the control port is unavailable', async t => {
+  const { StandaloneRuntime } = await import('../dist/runtime/index.js')
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'core-port-'))
+  t.after(() => fs.rmSync(home, {recursive: true, force: true}))
+  const first = new StandaloneClientApi({ home, status: () => ({}), stop() {} })
+  const { port } = await first.start()
+  t.after(() => first.close())
+  assert.ok(port)
+  let healthy
+  const service = new StandaloneRuntime({
+    home, maxTicks: 1, clientApi: {enabled: true, port},
+    model: async () => ({ text: 'ok', toolCalls: [] }),
+    onTickComplete: value => { healthy = value }
+  })
+  assert.ok((await service.start()).ok)
+  const status = StandaloneRuntime.readStatus(home)
+  assert.equal(status.lastTickOk, true)
+  assert.equal(healthy, false)
+  assert.match(status.degraded.join(), /API/)
+  assert.equal(readClientApiDescriptor(home).port, port)
+})

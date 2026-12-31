@@ -146,13 +146,18 @@ export class ToolRegistry {
       return { callId, ok: false, content: '', error: `参数不对：${bad}` }
     }
     const timeout = reg.spec.timeoutMs ?? this.defaultTimeoutMs
+    const deadline = new AbortController()
+    const signal = AbortSignal.any([ctx.signal, deadline.signal])
     let timer: NodeJS.Timeout | undefined
     try {
       const raced = await Promise.race([
-        reg.handler(args, { ...ctx, callId }),
+        reg.handler(args, { ...ctx, signal, callId }),
         new Promise<ToolOutput>((resolve) => {
           timer = setTimeout(
-            () => resolve({ ok: false, content: '', error: `工具超时（${timeout}ms）` }),
+            () => {
+              resolve({ ok: false, content: '', error: `工具超时（${timeout}ms）`, meta: { effect: { status: 'unknown' } } })
+              deadline.abort(new DOMException('工具调用超时', 'TimeoutError'))
+            },
             timeout
           )
         })
@@ -195,6 +200,7 @@ export class ToolRegistry {
         callId,
         ok: false,
         content: '',
+        ...(reg.spec.risk !== 'safe' ? { meta: { effect: { status: 'unknown' } } } : {}),
         error: err instanceof Error ? err.message.slice(0, 400) : String(err).slice(0, 400)
       }
     } finally {

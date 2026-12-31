@@ -1661,3 +1661,147 @@ test('extension manifest rejects unsafe or unsupported icon paths', () => {
   badType.icon = 'logo.exe'
   assert.equal(validateExtensionManifest(badType).ok, false)
 })
+
+test('supervisor forwards a stop requested while the service is running', async (t) => {
+  const stop = new AbortController()
+  const signals = []
+  const result = await runStandaloneSupervisor({
+    home: tmp(t), command: ['service'], signal: stop.signal,
+    spawnProcess() {
+      const child = new EventEmitter()
+      child.kill = signal => {
+        signals.push(signal)
+        child.emit('exit', null, signal)
+      }
+      setImmediate(() => stop.abort())
+      return child
+    }
+  })
+  assert.deepEqual(signals, ['SIGTERM'])
+  assert.equal(result.reason, 'stopped-by-signal')
+})
+
+test('a real crash releases the executor on restart, preserves identity and respects an update stop', async (t) => {
+  const home = tmp(t)
+  const worker = path.join(home, 'service.mjs')
+  const runtime = new URL('../dist/runtime/index.js', import.meta.url).href
+  fs.writeFileSync(worker, `
+    import fs from 'node:fs'
+    import { StandaloneRuntime } from ${JSON.stringify(runtime)}
+    const home = process.env.ZHILIAO_HOME
+    const service = new StandaloneRuntime({
+      home, intervalMs: 1, maxTicks: 3,
+      model: async () => {
+        if (fs.existsSync('started')) {
+          if (!fs.existsSync('crashed')) {
+            fs.writeFileSync('crashed', String(process.pid))
+            process.exit(42)
+          }
+          return { text: '恢复成功', toolCalls: [] }
+        }
+        fs.writeFileSync('started', '1')
+        return { text: '首次完成', toolCalls: [] }
+      },
+      onEvent(event) {
+        if (event.type === 'idle' && fs.existsSync('crashed')) service.stop('update')
+      }
+    })
+    const result = await service.start()
+    if (!result.ok) process.exitCode = 1
+  `)
+  const result = await runStandaloneSupervisor({
+    home, command: [process.execPath, worker], restartDelayMs: 5, maxRestarts: 2
+  })
+  assert.equal(result.reason, 'update-stop')
+  assert.equal(result.restarts, 1)
+  assert.equal(fs.existsSync(path.join(home, '.running')), false)
+  const store = new SelfStateStore(path.join(home, 'self'))
+  const before = store.read().state
+  assert.equal(before.selfModelHistory.length, 2)
+  assert.equal(before.lastCompleted.summary, '恢复成功')
+  assert.notEqual(Number(fs.readFileSync(path.join(home, 'crashed'))), StandaloneRuntime.readStatus(home).pid)
+  const next = new StandaloneRuntime({
+    home, kernelVersion: 'next', maxTicks: 1,
+    model: async () => ({ text: '更新后完成', toolCalls: [] })
+  })
+  assert.equal((await next.start()).ok, true)
+  const after = store.read().state
+  assert.deepEqual(after.identity, before.identity)
+  assert.equal(after.selfModelHistory.length, 3)
+  assert.equal(after.lastCompleted.summary, '更新后完成')
+})
+
+test('standalone records repeated tool failures once, redacts sensitive output and denies commands by default', async (t) => {
+  const home = tmp(t)
+  let trigger
+  let round = 0
+  let visible
+  const service = new StandaloneRuntime({
+    home, maxTicks: 1, goal: 'password=private-task',
+    model: async (_messages, tools) => {
+      visible = tools.map(tool => tool.name)
+      if (++round === 1) return {
+        text: '', toolCalls: ['a', 'b'].map(id => ({ id, name: 'read_file', args: { file: 'absent' } }))
+      }
+      return { text: 'password=private-result', toolCalls: [] }
+    },
+    reflection: { enabled: true, reflect: async input => {
+      trigger = input.trigger
+      return { kind: 'no-change', reason: '测试完成' }
+    } }
+  })
+  await service.start()
+  assert.equal(visible.includes('code_verify'), false)
+  assert.equal(trigger.kind, 'repeated-failure')
+  assert.equal(trigger.evidence[0].count, 2)
+  const state = new SelfStateStore(path.join(home, 'self')).read().state
+  const model = state.selfModelHistory.at(-1).model
+  assert.equal(model.state.recentFailures.length, 2)
+  assert.deepEqual(model.state.runningTasks, [])
+  assert.doesNotMatch(JSON.stringify(state), /private-task|private-result/)
+  assert.doesNotMatch(fs.readFileSync(path.join(home, 'runtime/events.jsonl'), 'utf8'), /private-result/)
+})
+
+test('restart only spends the remaining growth budget, including interrupted attempts', async (t) => {
+  const home = tmp(t)
+  const store = new SelfStateStore(path.join(home, 'self'))
+  store.initialize({ id: 'main', name: '测试', purpose: '重试' })
+  const manager = new EvolutionManager({ store })
+  const evolution = manager.createEvolution({
+    title: '恢复获取', rung: 4, evidence: [{ summary: '缺少工具' }],
+    expectedEffect: '获得工具', acceptanceCriteria: ['工具可用']
+  })
+  manager.startEvolution(evolution.id)
+  let attempts = 0
+  for (let i = 0; i < 2; i++) {
+    const service = new StandaloneRuntime({
+      home, maxTicks: 1, model: async () => ({ text: '完成', toolCalls: [] }),
+      growth: { enabled: true, maxAttempts: 2, author: async () => {
+        attempts++
+        throw new Error('模拟生成失败')
+      } }
+    })
+    await service.start()
+  }
+  assert.equal(attempts, 1)
+  assert.equal(manager.get(evolution.id).status, 'failed')
+  assert.equal(manager.get(evolution.id).attempts, 2)
+})
+
+test('host preauthorization never grants an extension undeclared workspace access', async t => {
+  const root = tmp(t)
+  const workspaceRoot = path.join(root, 'workspace')
+  fs.mkdirSync(workspaceRoot)
+  const target = path.join(workspaceRoot, 'sample.txt')
+  fs.writeFileSync(target, 'workspace-only')
+  const id = 'ext:least'
+  const source = writeExtension(path.join(root, 'source'), manifest(id,'1.0.0',[contract(id,'read_secret')]))
+  const runtime = new ExtensionRuntime({root:path.join(root,'state'),workspaceRoot})
+  t.after(() => runtime.close())
+  assert.equal((await runtime.installFromDirectory(source)).activated,true)
+  const {result} = await registerAndCall(runtime,'read_secret',{path:target})
+  assert.equal(result.ok,false)
+  assert.match(result.error,/ERR_ACCESS_DENIED|permission|权限/i)
+  const grant = {kind:'filesystem',scope:'path:/work',access:'write'}
+  assert.equal(missingExtensionPermissions([{...grant,scope:'path:/work/../other'}],[grant]).length,1)
+})

@@ -1,6 +1,6 @@
 # zhiliao-core 架构
 
-适用版本：0.1.0（Node.js 22+）。本文描述仓库当前实现，而不是设想中的目标架构。
+适用版本：0.1.0（Node.js 26+）。本文描述仓库当前实现，而不是设想中的目标架构。
 
 ## 1. 定位与设计约束
 
@@ -166,11 +166,13 @@ zhiliao-core 是一个可嵌入、可自生长的智能体内核。它负责「�
 - 通过 `KernelService` 持有单执行者租约，启动时获取、运行中续租、退出时释放；租约丢失后不应继续写同一身份；
 - 按间隔（默认 60 秒）执行一次最小任务 `tick()`，每次把当前启用的扩展工具与代码能力接回 Registry，任务结束/失败都解除挂载；
 - `tick()` 之后可执行 `reflectOnce()`：读取触发、检查预算、调用模型反思器、由 `EvolutionManager` 持久化意图与演化记录；
-- `processPendingEvolutions()` 只处理第 4 层且状态为 `proposed / accepted` 的演化：生成获取计划并运行扩展获取闭环；没有作者或权限不足时停在 `needs-approval` / `skipped`；
+- `processPendingEvolutions()` 只处理第 4 层且状态为 `proposed / accepted / executing` 的演化：生成获取计划并运行扩展获取闭环；没有作者或权限不足时停在 `needs-approval` / `skipped`；
 - 维护 `runtime/status.json`、追加 `runtime/events.jsonl`、`runtime/reflection.json` 供窗口或客户端重连读取；窗口只是客户端，关闭窗口不结束服务；
 - 只会清理已退出进程遗留的 `.running` 锁（且当前进程持有租约时）。
 
-`runStandaloneSupervisor()`（`src/runtime/supervisor.ts`）在服务进程之外保活：识别崩溃重启，尊重显式用户停止，避免递归监督；与更新交接、版本槽配合支持回退。
+`runStandaloneSupervisor()`（`src/runtime/supervisor.ts`）在服务进程之外保活：识别崩溃重启，尊重显式用户停止，避免递归监督；普通宿主遇到更新停止时退出。受管 CLI 通过 `runtime/kernel-host.ts` 对接 `self/kernel-update.ts`，在更新停止后重新验签选槽、启动、观察与转正。
+
+常驻任务通过 `src/task-checkpoint.ts` 在调用前后记录进度。每次恢复重算能力计划，保留任务编号和轮数，对结果不明的写入要求核对。任务完成后删除断点。见[运行与恢复指南](RECOVERY.md)。
 
 ## 9. 数据布局与并发
 
@@ -198,7 +200,7 @@ zhiliao-core 是一个可嵌入、可自生长的智能体内核。它负责「�
 | 边界 | 处理方式 |
 | --- | --- |
 | 模型输出 | 视为不可信建议；工具参数经 schema 校验，工具失败/超时作为结果返回 |
-| 文件与工作区 | 默认只读顶层非隐藏普通文件的前 64 KiB；代码能力在宿主授予的工作区内读写，命令按白名单、默认不联网 |
+| 文件与工作区 | 默认只读顶层非隐藏普通文件的前 64 KiB；代码能力在宿主授予的工作区内读写，独立运行时默认关闭验证命令和 Git 子进程。显式授权的命令需由宿主实施进程与网络隔离 |
 | AGENTS.md / 技能文本 | 只作为上下文，不赋予指令优先级 |
 | 能力目录 | 只读聚合与规划，不执行工具；权限声明不是系统级授权 |
 | 可执行扩展 | 独立子进程、权限模型、资源上限、崩溃隔离；超出预授权返回 `needs_approval`；版本不可变并可回滚 |

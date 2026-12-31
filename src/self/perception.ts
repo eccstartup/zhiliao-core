@@ -146,8 +146,8 @@ export function isSafeProbe(probe: PerceptionProbe | undefined): boolean {
 }
 
 function mergeContribution(target: PerceptionContribution, part: PerceptionContribution): void {
-  if (part.descriptors?.length) target.descriptors = [...(target.descriptors ?? []), ...part.descriptors]
-  if (part.contracts?.length) target.contracts = [...(target.contracts ?? []), ...part.contracts]
+  if (part.descriptors) target.descriptors = [...(target.descriptors ?? []), ...part.descriptors]
+  if (part.contracts) target.contracts = [...(target.contracts ?? []), ...part.contracts]
   if (part.activities?.length) target.activities = [...(target.activities ?? []), ...part.activities]
   if (part.environment) target.environment = { ...(target.environment ?? {}), ...part.environment }
   if (part.health) target.health = { ...(target.health ?? {}), ...part.health }
@@ -316,7 +316,6 @@ export class PerceptionManager {
       form: merged.form ?? previous?.form,
       identityMirror: merged.identityMirror ?? previous?.identityMirror,
       health: merged.health,
-      capabilities: merged.contracts?.length || merged.descriptors?.length ? undefined : previous?.capabilities,
       activities: merged.activities,
       unknowns: merged.unknowns ?? previous?.unknowns,
       issues,

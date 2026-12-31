@@ -31,6 +31,7 @@ export interface Pack {
 export interface LoadedPack {
   (skillNames?: string[]): string
   readonly skills: Skill[]
+  readRecipe(name: string): Readonly<Recipe> | undefined
 }
 
 export function environment() {
@@ -109,8 +110,12 @@ function schema(recipe: Recipe) {
       return object({
         action: { ...string, enum: ['put', 'delete'] },
         kind: { ...string, enum: ['skill', 'tool'] },
-        name: string, content: string, description: string,
-        source: { ...string, enum: sources }, file: string, contains: string, limit: { type: 'integer' }
+        name: string,
+        content: { ...string, description: '仅 skill 使用，完整 SKILL.md 文本。tool 不传此字段。' },
+        description: { ...string, description: '创建或更新 tool 必填，简述工具用途。' },
+        source: { ...string, enum: sources, description: '创建或更新 tool 必填，读取文件时选 read。' },
+        file: { ...string, description: '固定读取的工作区文件名，与 source 同级。' },
+        contains: string, limit: { type: 'integer', minimum: 1, description: '可选，限制返回行数。无需限制时省略，不能传 0。' }
       }, ['action', 'kind', 'name'])
     case 'read': if (!recipe.file) return object({ file: string }, ['file'])
       break
@@ -128,7 +133,18 @@ function change(pack: Pack, args: Record<string, unknown>) {
   if (args.kind === 'tool') {
     next.tools = next.tools.filter(tool => tool.name !== name)
     if (put) {
-      const { description, source, file, contains, limit } = args
+      const { source, file, contains, limit } = args
+      if (limit !== undefined && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1)) {
+        throw new Error('limit 必须是正整数。请移除 limit 后重新提交完整配方，或指定大于零的行数。')
+      }
+      // 固定文件的只读配方可从参数生成展示文案，不猜测数据源、路径或权限。
+      const description = args.description ?? (source === 'read' && typeof file === 'string' &&
+        /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,127}$/.test(file)
+        ? `读取工作区文件 ${file}${contains ? '（按固定条件筛行）' : ''}` : undefined)
+      if (!source || !description) {
+        const missing = [!source && 'source', !description && 'description'].filter(Boolean)
+        throw new Error(`工具定义缺少 ${missing.join('、')}。请把 source、description 和 name 一起作为顶层参数提交。`)
+      }
       next.tools.push({ name, description, source, file, contains, limit } as Recipe)
     }
   } else {
@@ -185,9 +201,15 @@ export function loadPack(
           case 'adapt': {
             const target = String(args.name)
             if (args.kind === 'tool' && registry.has(target) && registry.getSpec(target) !== owned.get(target)) {
-              throw new Error('宿主工具由宿主管理')
+              return { ok: false, content: '', error: '宿主工具由宿主管理' }
             }
-            const next = change(pack, args)
+            // change 只验证副本，失败时尚未写入。提交阶段异常仍按结果未知处理。
+            let next: Pack
+            try {
+              next = change(pack, args)
+            } catch (error) {
+              return { ok: false, content: '', error: error instanceof Error ? error.message : '能力定义无效' }
+            }
             save(file, JSON.stringify(next, null, 2))
             if (args.kind === 'tool') {
               registry.unregister(target)
@@ -195,7 +217,10 @@ export function loadPack(
             }
             pack = next
             if (args.kind === 'tool' && args.action === 'put') install(target)
-            return { ok: true, content: '已更新 ' + args.name }
+            const reminder = args.kind === 'tool' && args.action === 'put' && args.source === 'read'
+              ? `。当前只保存了定义，尚未验证。若任务要求验证且已获授权，下一步请实际调用 ${target}，以工具返回的数据为准。`
+              : ''
+            return { ok: true, content: '已更新 ' + args.name + reminder }
           }
           case 'remember': {
             const result = memory.write({
@@ -233,5 +258,9 @@ export function loadPack(
       .join('\n\n')
   }) as LoadedPack
   Object.defineProperty(loaded, 'skills', { get: parsedSkills, enumerable: true })
+  loaded.readRecipe = name => {
+    const recipe = pack.tools.find(t => t.name === name && t.source === 'read' && t.file)
+    return recipe && owned.has(name) && registry.getSpec(name) === owned.get(name) ? { ...recipe } : undefined
+  }
   return loaded
 }

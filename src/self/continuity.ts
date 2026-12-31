@@ -649,8 +649,20 @@ export class SelfStateStore {
   }
 
   /** 保存自我模型历史；只保留最近的若干条。 */
-  recordSelfModel(model: SelfModel, summary?: string): SelfStateDocument {
+  recordSelfModel(
+    model: SelfModel,
+    summary?: string,
+    checkpoint?: { resume: NonNullable<SelfStateDocument['resume']>; completed: boolean }
+  ): SelfStateDocument {
     return this.mutate((draft) => {
+      // 恢复点与其对应的模型在同一次原子替换中提交。更新交接不代表任务完成。
+      if (checkpoint) {
+        draft.resume = checkpoint.resume
+        if (checkpoint.completed) {
+          const { at, taskId, note } = checkpoint.resume
+          draft.lastCompleted = { at, taskId, summary: note }
+        }
+      }
       draft.selfModelHistory.push({
         revision: model.revision,
         generatedAt: model.generatedAt,

@@ -34,6 +34,7 @@ export interface StandaloneClientApiOptions {
   status: () => unknown
   /** POST /v1/control action=stop。只允许 user / shutdown，仍走原有正常停止路径。 */
   stop: (reason: 'user' | 'shutdown') => void
+  restart?: () => void
   /** 固定端口（测试 / 宿主）；默认 0 由系统分配。 */
   port?: number
   clock?: () => number
@@ -177,7 +178,7 @@ export class StandaloneClientApi {
     // 只删除自己写出的描述，避免误删另一个服务实例的端点。
     try {
       const raw = JSON.parse(fs.readFileSync(this.tokenFile, 'utf8')) as Partial<ClientApiDescriptor>
-      if (raw.pid === process.pid) fs.unlinkSync(this.tokenFile)
+      if (raw.pid === process.pid && raw.token === this.token) fs.unlinkSync(this.tokenFile)
     } catch {
       /* ignore */
     }
@@ -249,6 +250,11 @@ export class StandaloneClientApi {
       const body = await this.readBody(req)
       if (!body) {
         this.json(res, 400, { ok: false, error: 'invalid_body' })
+        return
+      }
+      if (body['action'] === 'restart' && this.options.restart) {
+        this.json(res, 200, { ok: true, accepted: 'restart' })
+        setImmediate(this.options.restart)
         return
       }
       if (body['action'] !== 'stop') {

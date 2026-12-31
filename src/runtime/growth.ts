@@ -32,6 +32,7 @@ export interface ExtensionAuthorFile {
 
 export interface ExtensionAuthorRequest {
   plan: ExtensionAcquisitionPlan
+  signal?: AbortSignal
   attempt: number
   maxAttempts: number
   /** 候选版本目录；作者只通过宿主代码工作区写这里。 */
@@ -218,7 +219,7 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
     if (options.evolution) {
       // 失败后被重置为 accepted 的记录进入下一次尝试；proposed 记录第一次进入。
       const status = options.evolution.manager.get(options.evolution.id)?.status
-      if (status === 'accepted' || status === 'proposed') {
+      if (status === 'accepted' || status === 'proposed' || status === 'executing') {
         options.evolution.manager.startEvolution(options.evolution.id)
       }
     }
@@ -234,6 +235,7 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
     try {
       authored = await author({
         plan,
+        signal: options.signal,
         attempt,
         maxAttempts,
         candidateDirectory,
@@ -262,6 +264,7 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
       }
       continue
     }
+    options.signal?.throwIfAborted()
     candidate.authorSummary = authored.summary
     const valid = validateAuthorFiles(authored.files)
     if (!valid.ok) {
@@ -312,6 +315,7 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
     }
 
     // 安装（受管版本目录；安装内部还会再验证一次）并按策略启用。
+    options.signal?.throwIfAborted()
     const install = await runtime.installFromDirectory(candidateDirectory, {
       activate: true,
       approve: options.approveNewPermissions === true
@@ -409,7 +413,7 @@ export async function runExtensionGrowth(options: ExtensionGrowthOptions): Promi
         unverified: []
       }
     }
-    if (integration.ran && !integration.ok) {
+    if (!integration.ok) {
       try {
         await runtime.disable(install.id)
       } catch {
@@ -609,9 +613,11 @@ export function createModelExtensionAuthor(options: {
 }): ExtensionAuthor {
   return async (request) => {
     const messages = buildExtensionAuthorPrompt(request)
-    const signal = options.signal
-      ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 120_000)])
-      : AbortSignal.timeout(options.timeoutMs ?? 120_000)
+    const signal = AbortSignal.any([
+      AbortSignal.timeout(options.timeoutMs ?? 120_000),
+      ...(options.signal ? [options.signal] : []),
+      ...(request.signal ? [request.signal] : [])
+    ])
     const response = await options.model(messages, [], signal)
     if (!response.text?.trim()) throw new Error('模型没有返回扩展产物')
     return parseAuthorJson(response.text)

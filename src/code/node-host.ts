@@ -116,6 +116,7 @@ function spawnSyncCompat(
 
 export function createNodeCodeWorkspaceHost(options: NodeCodeWorkspaceHostOptions): CodeWorkspaceHost {
   const root = fs.realpathSync(options.root)
+  const gitEnabled = !options.allowedCommands || options.allowedCommands.includes('git')
   const ignoreDirs = new Set(options.ignoreDirs ?? ['.git', 'node_modules'])
   const preimageLimit = options.preimageContentLimit ?? 64 * 1024
   // 不把宿主的全部环境（可能含长期凭据 / API Key）交给代码命令。
@@ -139,7 +140,7 @@ export function createNodeCodeWorkspaceHost(options: NodeCodeWorkspaceHostOption
       if (!isInside(root, real)) throw new Error(`符号链接指向工作区之外：${rel}`)
       return real
     } catch (err) {
-      if (!allowMissing) throw err
+      if (!allowMissing || (err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
       // 新文件：确认最近的已存在父目录真实路径仍在工作区内。
       let parent = path.dirname(lexical)
       while (parent !== root && !fs.existsSync(parent)) parent = path.dirname(parent)
@@ -202,9 +203,9 @@ export function createNodeCodeWorkspaceHost(options: NodeCodeWorkspaceHostOption
   function commandAllowed(request: CodeCommandRequest): boolean {
     const allowed = options.allowedCommands
     if (!allowed) return true
-    if (allowed.includes(request.command)) return true
-    const joined = [request.command, ...(request.args ?? [])].join(' ')
-    return allowed.some((entry) => joined === entry || joined.startsWith(`${entry} `))
+    const argv = [request.command, ...(request.args ?? [])]
+    return allowed.some((entry) => entry === request.command ||
+      entry.trim().split(/\s+/).every((token, index) => token === argv[index]))
   }
 
   return {
@@ -229,7 +230,7 @@ export function createNodeCodeWorkspaceHost(options: NodeCodeWorkspaceHostOption
       let mainWorkspace: string | undefined
       let dirty: boolean | undefined
       let changedFiles: string[] | undefined
-      if (fs.existsSync(path.join(root, '.git'))) {
+      if (gitEnabled && fs.existsSync(path.join(root, '.git'))) {
         const top = git(root, ['rev-parse', '--show-toplevel'])
         if (top.ok) {
           vcs = 'git'
@@ -270,10 +271,10 @@ export function createNodeCodeWorkspaceHost(options: NodeCodeWorkspaceHostOption
       }
       let validationAvailable = false
       try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')) as {
+        const pkg = JSON.parse(fs.readFileSync(resolvePath('package.json'), 'utf8')) as {
           scripts?: Record<string, string>
         }
-        validationAvailable = Boolean(pkg.scripts?.test || pkg.scripts?.build || pkg.scripts?.typecheck)
+        validationAvailable = options.allowedCommands?.length !== 0 && Boolean(pkg.scripts?.test || pkg.scripts?.build || pkg.scripts?.typecheck)
       } catch {
         // 没有 package.json 也可以由外部验证方式检查；默认未知为 false。
       }
@@ -573,7 +574,7 @@ export function createNodeCodeWorkspaceHost(options: NodeCodeWorkspaceHostOption
     },
 
     async diff(diffOptions = {}): Promise<CodeDiffResult> {
-      if (!fs.existsSync(path.join(root, '.git'))) {
+      if (!gitEnabled || !fs.existsSync(path.join(root, '.git'))) {
         return { ok: false, text: '', error: '这个工作区没有 Git 版本控制接口，无法查看差异' }
       }
       const args = ['diff', '--no-color']

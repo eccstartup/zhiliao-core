@@ -942,3 +942,67 @@ test('standalone run injects self context and persists continuous self', async t
   const readAgain = store.read()
   assert.ok(readAgain.state.revision > read.state.revision)
 })
+
+test('an empty capability snapshot removes stale tools and activity never mutates history', async () => {
+  const host = { kind: 'standalone', version: '1' }
+  const identity = { id: 'main', name: '测试' }
+  const previous = buildSelfModel({ host, identity, contracts: [contract('old_tool')] })
+  const copy = structuredClone(previous)
+  const updated = buildSelfModel({
+    host, identity, previous, activities: [{ name: 'old_tool', at: 99, ok: true }]
+  })
+  assert.equal(updated.capabilities[0].lastUsedAt, 99)
+  assert.deepEqual(previous, copy)
+  const perception = new PerceptionManager({
+    host, identity, previous, providers: [{ id: 'empty', snapshot: () => ({ descriptors: [] }) }]
+  })
+  assert.deepEqual((await perception.observe('capability-change')).model.capabilities, [])
+})
+
+test('update recovery isolates identities, preserves completion and keeps handoff on write failure', async t => {
+  const root = tmp(t)
+  const store = new SelfStateStore(path.join(root, 'self'))
+  const other = new SelfStateStore(path.join(root, 'other'))
+  const identity = { id: 'main', name: '知了', purpose: '测试' }
+  store.initialize(identity)
+  other.initialize({ ...identity, id: 'other' })
+  store.recordResume({ at: 1, taskId: 'done', note: '真实任务' })
+  const state = store.read().state
+  const handoffs = new HandoffStore(path.join(root, 'update'))
+  let checks = 0
+  const host = {
+    checkUnknownEffect() { checks++; return { status: 'applied' } },
+    perceive: () => buildSelfModel({ host: { kind: 'desktop' }, identity })
+  }
+  const args = { host, store, handoffs, kernelVersion: '2' }
+  const failed = await recoverAfterUpdate({ ...args, host: { ...host, perceive() { throw new Error('offline') } } })
+  assert.equal(failed.ok, false)
+  handoffs.write(buildUpdateHandoff({
+    state, kernelVersion: '1',
+    unknownExternalEffects: [{ id: 'old', capability: 'save', description: '保存', at: 1 }]
+  }))
+  assert.equal((await recoverAfterUpdate({ ...args, store: other })).ok, false)
+  assert.equal(checks, 0)
+  const write = store.recordSelfModel
+  store.recordSelfModel = () => { throw new Error('disk full') }
+  assert.equal((await recoverAfterUpdate(args)).ok, false)
+  assert.ok(handoffs.exists())
+  store.recordSelfModel = write
+  assert.equal((await recoverAfterUpdate(args)).ok, true)
+  assert.deepEqual(store.read().state.lastCompleted, state.lastCompleted)
+})
+
+test('a former lease holder cannot overwrite successor status on shutdown', t => {
+  let now = 1
+  const root = tmp(t)
+  const options = { root, identityId: 'main', kernelVersion: '1', hostType: 'test', clock: () => now }
+  const first = new KernelService(options)
+  const second = new KernelService(options)
+  assert.ok(first.start().ok)
+  now += 60_000
+  assert.ok(second.start().ok)
+  const current = KernelService.readStatus(root)
+  first.stop('user')
+  assert.deepEqual(KernelService.readStatus(root), current)
+  second.stop()
+})

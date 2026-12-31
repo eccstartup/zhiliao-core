@@ -39,6 +39,8 @@ export interface CodeCapabilityOptions {
   }
   /** 当前是否已授权；未授权时工具仍可在目录里展示，但不能通过契约校验进入计划。 */
   authorized?: boolean
+  /** 宿主关闭命令执行时不挂载验证工具。 */
+  verification?: boolean
   /** 宿主额外要求的权限范围声明。 */
   extraPermissions?: string[]
   /** 工具结果溢出回调用的默认输出上限。 */
@@ -303,6 +305,7 @@ export function registerCodeCapability(
 ): { contracts: HandContract[]; tools: ToolSpec[] } {
   const host = options.host
   const contracts = codeCapabilityContracts({ authorized: options.authorized })
+    .filter((contract) => options.verification !== false || contract.identity.name !== 'code_verify')
   const inputSchemas = schemas()
   const tools: ToolSpec[] = []
   const register = (name: string, handler: (args: Record<string, unknown>, ctx: ToolContext) => Promise<{ ok: boolean; content: string; error?: string; meta?: Record<string, unknown> }>) => {
@@ -432,7 +435,7 @@ export function registerCodeCapability(
     }
   })
 
-  register('code_verify', async (args, ctx) => {
+  if (options.verification !== false) register('code_verify', async (args, ctx) => {
     const checks = Array.isArray(args.checks) ? (args.checks as CodeVerificationCheck[]) : []
     if (!checks.length) return { ok: false, content: '', error: '没有验证命令' }
     const result = await verifyCodeWorkspace(host, checks, ctx.signal)

@@ -422,12 +422,6 @@ export function requiredExtensionPermissions(manifest: ExtensionManifest): HandP
   return collectExtensionPermissions(manifest).scopes.filter((s) => s.required)
 }
 
-function accessRank(access: HandPermissionScope['access']): number {
-  // 同一类别内 write 自然包含 read；其它访问方式只有完全相同才算覆盖。
-  if (access === 'read') return 1
-  return 2
-}
-
 function pathScopePath(scope: string): string | undefined {
   const match = /^path:(.+)$/.exec(scope)
   if (!match) return undefined
@@ -439,6 +433,7 @@ function scopeCovers(granted: HandPermissionScope, required: HandPermissionScope
   if (granted.kind !== required.kind) return false
   const gPath = pathScopePath(granted.scope)
   const rPath = pathScopePath(required.scope)
+  if (rPath && (rPath.split('/').includes('..') || rPath.includes('*'))) return false
   let scopeOk = granted.scope === '*' || granted.scope === required.scope
   if (!scopeOk && gPath && rPath) {
     scopeOk = rPath === gPath || rPath.startsWith(`${gPath}/`)
@@ -447,7 +442,7 @@ function scopeCovers(granted: HandPermissionScope, required: HandPermissionScope
   if (granted.access === required.access) return true
   if (required.kind === 'filesystem' && granted.access === 'write' && required.access === 'read') return true
   // execute / connect / use 不是可以互相推导的访问方式。
-  return accessRank(granted.access) >= accessRank(required.access) && granted.kind === 'filesystem'
+  return false
 }
 
 /** 返回 required 中未被 granted 覆盖的范围。 */

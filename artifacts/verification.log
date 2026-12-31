@@ -1,0 +1,15 @@
+> zhiliao-core@0.1.0 verify:sandbox
+> npm run build && node tools/verify-sandbox.mjs --save-package
+
+
+> zhiliao-core@0.1.0 build
+> tsc -p tsconfig.json
+
+离线安装、首次初始化和凭据保护通过
+通过构建和签名，95 项内核测试通过
+通过构建和签名，95 项内核测试通过
+模拟登录启动、创建工具、崩溃接管、同任务调用新工具通过
+候选启动和主动回退通过
+60 秒观察期、转正及重启后身份和版本核对通过
+主动停止和再次登录保持停止通过
+{"package":"zhiliao-core-0.1.0.tgz","integrity":"sha512-/IIPsWEssJekXyt/d6q7O3hxKN8Hm8f+9Otg9YxP0yWKE3fFSFQuHqhAVePSf3+npCkIaXFvX3hQaDFEQvU3NQ==","modelRequests":45}

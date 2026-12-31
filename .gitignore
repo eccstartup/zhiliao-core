@@ -1,4 +1,6 @@
 node_modules/
 dist/
 *.tgz
+.verify-*/
 .DS_Store
+.live-model/

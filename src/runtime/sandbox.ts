@@ -153,13 +153,12 @@ export function buildExtensionSandbox(options: ExtensionSandboxOptions): Extensi
 
   let needsNetwork = false
   let needsChildProcess = false
-  let needsFilesystem = false
+  // 即使扩展没有声明额外文件权限，仍必须限制其根目录。
   const unenforced: string[] = []
   const proxyUrl = options.networkPolicy?.proxy?.trim()
 
   for (const scope of options.grantedScopes) {
     if (scope.kind === 'filesystem') {
-      needsFilesystem = true
       let target: string | undefined
       if (scope.scope === 'workspace') target = workspaceRoot
       else if (scope.scope === 'extension-data') target = dataDir
@@ -189,10 +188,14 @@ export function buildExtensionSandbox(options: ExtensionSandboxOptions): Extensi
     // resource 类范围只用于配额 / 说明，不需要额外系统权限。
   }
 
-  if (needsFilesystem && !capabilities.filesystem) unenforced.push('filesystem')
+  if (!capabilities.permissionModel || !capabilities.filesystem) unenforced.push('filesystem')
   if (needsNetwork && !capabilities.network) unenforced.push('network')
   if (needsChildProcess && !capabilities.childProcess) unenforced.push('command')
 
+  if ([...read, ...write].some(item => item.includes('*'))) {
+    return { ok: false, args: [], env: {}, cwd: dataDir,
+      enforced: { filesystem: false, network: false, childProcess: false }, reason: '沙箱路径不能包含通配符' }
+  }
   if (unenforced.length && !options.allowUnenforcedPermissions) {
     return {
       ok: false,
@@ -236,6 +239,10 @@ export function buildExtensionSandbox(options: ExtensionSandboxOptions): Extensi
     : undefined
   const hasCommandPolicy = needsChildProcess && commandPolicy !== undefined
   const hasNetworkPolicy = needsNetwork && (domains !== undefined || Boolean(proxyUrl))
+  if ((hasCommandPolicy || hasNetworkPolicy) && (!options.guardFile || !fs.existsSync(options.guardFile))) {
+    return { ok: false, args: [], env: {}, cwd: dataDir,
+      enforced: { filesystem: false, network: false, childProcess: false }, reason: '缺少扩展策略守卫' }
+  }
   if ((hasCommandPolicy || hasNetworkPolicy) && options.guardFile) {
     const guardFile = canonicalPath(options.guardFile)
     addUnique(read, guardFile)
@@ -277,4 +284,29 @@ function hostNeedsNetworkProxy(needsNetwork: boolean, proxyUrl: string | undefin
   } catch {
     return false
   }
+}
+
+/** 严格离线模式。macOS 另加系统策略，缺少执行器时拒绝启动，不退回普通进程。 */
+export function offlineExtensionCommand(node: string, args: string[]): [string, string[]] {
+  if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/sandbox-exec')) {
+    throw new Error('严格离线模式需要 macOS sandbox-exec')
+  }
+  if (args.includes('--allow-net') || args.includes('--allow-child-process') || !args.includes('--permission')) {
+    throw new Error('严格离线模式要求 Node 权限模型，禁止网络和子进程')
+  }
+  const literal = (file: string) => {
+    if (!path.isAbsolute(file) || /[\x00-\x1f*]/.test(file)) throw new Error('离线沙箱路径无效')
+    return JSON.stringify(canonicalPath(file))
+  }
+  // Node 负责读范围；外层额外限制网络、派生进程及写入。保留 dyld 所需系统访问。
+  const rules = [
+    '(version 1)', '(allow default)', '(deny network*)', '(deny process-fork)',
+    '(deny file-write*)', '(allow file-write* (literal "/dev/null"))'
+  ]
+  for (const arg of args) {
+    if (arg.startsWith('--allow-fs-write=')) {
+      rules.push(`(allow file-write* (subpath ${literal(arg.slice('--allow-fs-write='.length))}))`)
+    }
+  }
+  return ['/usr/bin/sandbox-exec', ['-p', rules.join('\n'), node, ...args]]
 }

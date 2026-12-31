@@ -358,9 +358,8 @@ function validManifestStructure(raw: unknown): raw is KernelManifest {
 }
 
 function safeRelative(rel: string): boolean {
-  if (!rel || path.isAbsolute(rel) || rel.includes('\0')) return false
-  const normalized = path.posix.normalize(rel.replace(/\\/g, '/'))
-  return normalized !== '..' && !normalized.startsWith('../') && !normalized.startsWith('/')
+  return typeof rel === 'string' && !/[\\:\0]/.test(rel) &&
+    rel.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
 }
 
 /**
@@ -372,6 +371,7 @@ export function verifyKernelSlot(root: string, id: string, slotDir: string): Ker
   const manifestFile = path.join(slotDir, 'manifest.json')
   let raw: unknown
   try {
+    if (!fs.lstatSync(slotDir).isDirectory()) return { ok: false, errors: ['内核槽不是普通目录'] }
     const stat = fs.lstatSync(manifestFile)
     if (!stat.isFile()) return { ok: false, errors: ['manifest.json 不是普通文件'] }
     raw = JSON.parse(fs.readFileSync(manifestFile, 'utf8'))
@@ -399,7 +399,8 @@ export function verifyKernelSlot(root: string, id: string, slotDir: string): Ker
       errors.push(`清单包含非法路径：${file.path}`)
       continue
     }
-    listed.add(path.posix.normalize(file.path))
+    if (listed.has(file.path)) errors.push(`清单路径重复：${file.path}`)
+    listed.add(file.path)
     const absolute = path.join(slotDir, file.path)
     try {
       const stat = fs.lstatSync(absolute)
@@ -419,7 +420,28 @@ export function verifyKernelSlot(root: string, id: string, slotDir: string): Ker
       errors.push(`版本文件缺失：${file.path}`)
     }
   }
-  if (!listed.has(path.posix.normalize(manifest.entries.index))) {
+  // 桌面加载器可以直接加载 dist 下的子模块，入口通过校验并不足够。
+  const checkDirectory = (dir: string): void => {
+    for (const item of fs.readdirSync(path.join(slotDir, dir), { withFileTypes: true })) {
+      const rel = dir + '/' + item.name
+      if (item.isDirectory()) checkDirectory(rel)
+      else if (!item.isFile() || !listed.has(rel)) errors.push(`未受清单保护的版本文件：${rel}`)
+    }
+  }
+  try {
+    if (!fs.lstatSync(path.join(slotDir, 'dist')).isDirectory()) errors.push('dist 不是普通目录')
+    else checkDirectory('dist')
+    // 早期桌面槽只列出 JS 文件。仅兼容固定的 ESM 标记，禁止额外解析规则。
+    if (!listed.has('package.json')) {
+      const pkg = path.join(slotDir, 'package.json')
+      if (!fs.lstatSync(pkg).isFile() || fs.readFileSync(pkg, 'utf8').trim() !== '{"type":"module"}') {
+        errors.push('package.json 没有出现在清单里')
+      }
+    }
+  } catch {
+    errors.push('无法检查版本目录')
+  }
+  if (!listed.has(manifest.entries.index)) {
     errors.push('入口文件没有出现在清单里')
   }
   if (!fs.existsSync(path.join(slotDir, manifest.entries.index))) {
@@ -729,7 +751,10 @@ export function activateKernelSlot(
   if (!safeKernelSlotId(slotId)) return { ok: false, reason: `非法内核版本槽标识：${slotId}` }
   const state = readKernelState(root)
   if (!state) return { ok: false, reason: '内核版本状态不存在，先初始化默认内核' }
-  if (state.candidate && state.candidate !== slotId) {
+  if (state.candidate === slotId) {
+    return { ok: true, previousStable: state.stable ?? 'bundled', candidate: slotId }
+  }
+  if (state.candidate) {
     return {
       ok: false,
       reason: `已有候选版本 ${state.candidate} 在观察期；先完成观察或回滚，再激活新的版本`
@@ -782,6 +807,13 @@ export function promoteKernelCandidate(
   }
   const record = state.slots[slotId]
   if (!record) return { ok: false, reason: `没有这个内核版本槽：${slotId}` }
+  if (record.status !== 'trying' && state.observation?.slotId !== slotId) return { ok: false, reason: '候选版本尚未试运行' }
+  const verified = verifyKernelSlot(root, slotId, kernelSlotDir(root, slotId))
+  if (!verified.ok) {
+    const reason = `提升前校验失败：${verified.errors.join('；')}`
+    failKernelCandidate(root, slotId, reason, { now })
+    return { ok: false, reason }
+  }
   state.stable = slotId
   state.current = slotId
   delete state.candidate

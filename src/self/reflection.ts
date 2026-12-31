@@ -69,7 +69,7 @@ export interface ReflectionTriggerInput {
     unknowns: string[]
     state: {
       commitments: Array<{ id: string; title: string; status?: string }>
-      recentFailures: Array<{ message?: string; taskId?: string; at: number; code?: string }>
+      recentFailures: Array<{ name?: string; capabilityId?: string; message?: string; taskId?: string; at: number; code?: string }>
     }
   }
   firstContact?: boolean
@@ -180,6 +180,8 @@ export function evaluateReflectionTriggers(input: ReflectionTriggerInput): Refle
   }> = [
     ...(input.failures ?? []),
     ...(input.model?.state.recentFailures ?? []).map((f) => ({
+      name: f.name,
+      capabilityId: f.capabilityId,
       message: f.message ?? '失败',
       at: f.at,
       code: f.code
