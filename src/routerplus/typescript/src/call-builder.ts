@@ -426,8 +426,22 @@ export class StreamBuilder {
           });
         }
       } else {
-        const input =
-          block.input !== undefined ? block.input : parseToolArgs(block.argsRaw, 'Streamed tool call');
+        let input: Record<string, unknown>;
+        if (block.input !== undefined) {
+          input = block.input;
+        } else {
+          try {
+            input = parseToolArgs(block.argsRaw, 'Streamed tool call');
+          } catch (error) {
+            if (!(error instanceof ModelConfigError)) throw error;
+            const stopReason = this.stopReason ?? 'end_turn';
+            const hint =
+              stopReason === 'max_tokens'
+                ? `输出达到长度上限被截断（stop_reason=max_tokens，工具参数只收到 ${block.argsRaw.length} 个字符）`
+                : `工具参数不完整（已收到 ${block.argsRaw.length} 个字符，stop_reason=${stopReason}）`;
+            throw new ModelConfigError('INVALID_RESPONSE', `${error.message}；${hint}`);
+          }
+        }
         out.push({ type: 'tool_use', id: block.id, name: block.name, input });
       }
     }

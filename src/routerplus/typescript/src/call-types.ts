@@ -209,8 +209,25 @@ export interface CallOptions {
 const REASONING_EFFORTS: readonly ReasoningEffort[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  return String(error);
+  if (!(error instanceof Error)) return String(error);
+  // fetch() hides the real network failure in `cause` (ECONNRESET, ETIMEDOUT,
+  // TLS errors, ...). Keep the chain so callers can tell the user what broke.
+  const seen = new Set<Error>();
+  const parts: string[] = [];
+  let current: unknown = error;
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    const detail =
+      typeof code === 'string' && code.length > 0 && !current.message.includes(code)
+        ? current.message.length > 0
+          ? `${current.message} [${code}]`
+          : `[${code}]`
+        : current.message;
+    if (detail.length > 0 && !parts.includes(detail)) parts.push(detail);
+    current = (current as { cause?: unknown }).cause;
+  }
+  return parts.length > 0 ? parts.join(' ← ') : error.message;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

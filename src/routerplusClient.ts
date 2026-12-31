@@ -366,8 +366,64 @@ async function streamOnce(
   }
 }
 
-/** 聊天 / Agent 共用的流式调用；原生 tools 不被支持时按旧行为回退到纯文本。 */
-export async function streamRouterPlusModel(
+const STREAM_RETRY_DELAYS_MS: readonly number[] = [500, 1500]
+
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error('aborted')
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(abortReason(signal))
+      return
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(abortReason(signal))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * 上游瞬时故障，可以在没有向调用方吐出任何内容时安全重发。
+ * 输出被 max_tokens 截断不算瞬时故障，重发大概率同样被截断。
+ */
+function isTransientModelError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return (
+      err.status === 408 ||
+      err.status === 425 ||
+      err.status === 429 ||
+      (err.status >= 500 && err.status < 600)
+    )
+  }
+  if (err instanceof ModelConfigError) {
+    if (err.code === 'HTTP_ERROR') {
+      return /HTTP request failed|HTTP stream interrupted|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|terminated|other side closed/i.test(
+        err.message
+      )
+    }
+    if (err.code === 'INVALID_RESPONSE') {
+      if (/max_tokens/.test(err.message)) return false
+      return /Streamed tool call|ended before completion|without a final response/i.test(err.message)
+    }
+    return false
+  }
+  return (
+    err instanceof Error &&
+    /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|socket hang up|terminated|other side closed/i.test(
+      err.message
+    )
+  )
+}
+
+async function streamWithNativeFallback(
   opts: RouterPlusStreamOptions
 ): Promise<RouterPlusStreamResult> {
   try {
@@ -391,6 +447,35 @@ export async function streamRouterPlusModel(
       }
     }
     throw err
+  }
+}
+
+/** 聊天 / Agent 共用的流式调用；原生 tools 不被支持时按旧行为回退到纯文本。 */
+export async function streamRouterPlusModel(
+  opts: RouterPlusStreamOptions
+): Promise<RouterPlusStreamResult> {
+  let emitted = false
+  const tracked: RouterPlusStreamOptions = {
+    ...opts,
+    onDelta: (text: string) => {
+      emitted = true
+      opts.onDelta?.(text)
+    },
+    onReasoning: (text: string) => {
+      emitted = true
+      opts.onReasoning?.(text)
+    }
+  }
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await streamWithNativeFallback(tracked)
+    } catch (err) {
+      const delay = STREAM_RETRY_DELAYS_MS[attempt]
+      if (emitted || delay === undefined || opts.signal.aborted || !isTransientModelError(err)) {
+        throw err
+      }
+      await sleep(delay, opts.signal)
+    }
   }
 }
 

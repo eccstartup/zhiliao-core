@@ -1195,9 +1195,15 @@ function createChatCompletionsDecoder(connection: Connection, model: string): Ch
   let finishReason: string | null = null;
   let stopped = false;
 
-  const finishNow = (events: StreamEvent[]): void => {
+  const finishNow = (events: StreamEvent[], complete: boolean): void => {
     if (stopped) return;
     stopped = true;
+    if (!complete && finishReason === null) {
+      throw new ModelConfigError(
+        'INVALID_RESPONSE',
+        'Chat stream ended before completion (no finish_reason or [DONE] marker was received)',
+      );
+    }
     for (const [key, entry] of entries) {
       if (entry.blockIndex === null) {
         if (entry.pendingArgs.length > 0 || entry.name.length > 0) {
@@ -1219,7 +1225,7 @@ function createChatCompletionsDecoder(connection: Connection, model: string): Ch
   const onFrame = (_eventName: string | null, data: string, events: StreamEvent[]): void => {
     if (data.length === 0) return;
     if (data.trim() === '[DONE]') {
-      finishNow(events);
+      finishNow(events, true);
       return;
     }
     const parsed = parseJsonText(data, 'Chat stream');
@@ -1317,7 +1323,7 @@ function createChatCompletionsDecoder(connection: Connection, model: string): Ch
   };
 
   return makeSseDecoder(onFrame, (events) => {
-    finishNow(events);
+    finishNow(events, false);
   });
 }
 

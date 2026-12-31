@@ -54,6 +54,23 @@ type FetchLike = (
   init: { method: string; headers: Record<string, string>; body: string },
 ) => Promise<FetchResponseLike>;
 
+/** Origin of the request target (never includes query strings, which can carry keys). */
+function requestOrigin(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+function requestFailure(context: string, url: string, error: unknown): ModelConfigError {
+  const origin = requestOrigin(url);
+  return new ModelConfigError(
+    'HTTP_ERROR',
+    `${context}${origin.length > 0 ? ` (${origin})` : ''}: ${errorMessage(error)}`,
+  );
+}
+
 /** Default transport backed by the runtime's global `fetch` (Node 18+, browsers, Deno, Bun). */
 export const defaultTransport: HttpTransport = async (request: HttpRequest): Promise<HttpResponse> => {
   const fetchFn = (globalThis as unknown as { fetch?: FetchLike }).fetch;
@@ -71,7 +88,7 @@ export const defaultTransport: HttpTransport = async (request: HttpRequest): Pro
       body: request.body,
     });
   } catch (error) {
-    throw new ModelConfigError('HTTP_ERROR', `HTTP request failed: ${errorMessage(error)}`);
+    throw requestFailure('HTTP request failed', request.url, error);
   }
   const headers: Record<string, string> = {};
   response.headers?.forEach((value, key) => {
@@ -113,7 +130,7 @@ async function send(transport: HttpTransport, request: HttpRequest): Promise<Htt
     return await transport(request);
   } catch (error) {
     if (error instanceof ModelConfigError) throw error;
-    throw new ModelConfigError('HTTP_ERROR', `HTTP request failed: ${errorMessage(error)}`);
+    throw requestFailure('HTTP request failed', request.url, error);
   }
 }
 
@@ -206,13 +223,18 @@ export async function callModel(
     }
     const decoder = createChatStreamDecoder(connection, prepared.model);
     let finalResponse: ChatResponse | undefined;
-    for await (const chunk of responseChunks(response)) {
-      for (const event of decoder.push(chunk)) {
+    try {
+      for await (const chunk of responseChunks(response)) {
+        for (const event of decoder.push(chunk)) {
+          if (event.type === 'done') finalResponse = event.response;
+        }
+      }
+      for (const event of decoder.finish()) {
         if (event.type === 'done') finalResponse = event.response;
       }
-    }
-    for (const event of decoder.finish()) {
-      if (event.type === 'done') finalResponse = event.response;
+    } catch (error) {
+      if (error instanceof ModelConfigError) throw error;
+      throw requestFailure('HTTP stream interrupted', prepared.url, error);
     }
     if (!finalResponse) {
       throw new ModelConfigError('INVALID_RESPONSE', 'Upstream stream ended without a final response');
@@ -243,8 +265,17 @@ export async function* streamModel(
     checkStatus(response, await readResponseText(response));
   }
   const decoder = createChatStreamDecoder(connection, prepared.model);
-  for await (const chunk of responseChunks(response)) {
-    for (const event of decoder.push(chunk)) yield event;
+  const iterator = responseChunks(response)[Symbol.asyncIterator]();
+  for (;;) {
+    let next: IteratorResult<string | Uint8Array>;
+    try {
+      next = await iterator.next();
+    } catch (error) {
+      if (error instanceof ModelConfigError) throw error;
+      throw requestFailure('HTTP stream interrupted', prepared.url, error);
+    }
+    if (next.done) break;
+    for (const event of decoder.push(next.value)) yield event;
   }
   for (const event of decoder.finish()) yield event;
 }
